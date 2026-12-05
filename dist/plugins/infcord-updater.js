@@ -4,7 +4,7 @@
 // @permissions http
 
 // ===== EDIT THESE TWO LINES =====
-const REPO    = "yourname/InfCord";   // GitHub owner/repo that hosts the releases
+const REPO    = "NamsJr/InfCord";     // GitHub owner/repo that hosts the releases
 const CURRENT = "0.1.0";              // InfCord version this build is
 // ================================
 
