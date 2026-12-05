@@ -1,0 +1,9 @@
+[package]
+name = "infcord-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "InfCord launcher: starts Phoenix suspended and injects the payload"
+
+[[bin]]
+name = "InfCord"
+path = "src/main.rs"

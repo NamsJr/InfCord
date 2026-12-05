@@ -1,0 +1,26 @@
+InfCord — NOTICE
+================
+
+This distribution bundles `phoenix.dll`, the plugin runtime engine from the
+Sunbird project.
+
+  Project : Sunbird
+  Source  : https://github.com/sunbird-tools/sunbird
+  Version : 0.6.9
+  License : European Union Public Licence v1.2 (EUPL-1.2)
+  Copyright: © the Sunbird authors / contributors
+
+`phoenix.dll` is distributed unmodified (compiled from the upstream source at
+the tag above). It is included so that InfCord can provide a plugin runtime for
+the Discord Phoenix client.
+
+Under the EUPL-1.2 you may obtain the corresponding source code, free of
+charge, from the upstream repository listed above, and from the exact source
+tree used to produce this build.
+
+InfCord's own components (`InfCord.exe`, the launcher/injector, and the
+bundled scripts and plugins) are original work and are licensed under the MIT
+License (see LICENSE), independent of the EUPL-1.2 runtime.
+
+The full text of the EUPL-1.2 is available at:
+  https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12

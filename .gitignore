@@ -1,0 +1,17 @@
+# build output
+/target/
+**/target/
+*.pdb
+*.bak
+
+# bundled runtime engine (EUPL-1.2; attached as a release asset, not versioned)
+dist/phoenix.dll
+
+# built binaries (shipped via GitHub Releases)
+dist/InfCord.exe
+dist/infcord.dll
+
+# keep scripts + source + plugins
+!dist/*.ps1
+!dist/*.bat
+!dist/plugins/*.js

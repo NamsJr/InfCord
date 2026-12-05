@@ -1,0 +1,9 @@
+[package]
+name = "infcord-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "InfCord as version.dll: loaded natively by Phoenix, no injection"
+
+[lib]
+name = "version"
+crate-type = ["cdylib"]

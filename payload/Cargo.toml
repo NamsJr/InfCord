@@ -1,0 +1,8 @@
+[package]
+name = "infcord"
+version = "0.1.0"
+edition = "2021"
+description = "InfCord payload: native runtime injected into Discord Phoenix"
+
+[lib]
+crate-type = ["cdylib"]
