@@ -153,9 +153,11 @@ class InfiniteCordTest
         W("  log native_build   : " + nat + (nat == EXPECT_NATIVE ? "  [MATCH]" : "  [DIFF expected " + EXPECT_NATIVE + "]"));
         W("  log client_build   : " + cli + (cli == EXPECT_CLIENT ? "  [MATCH]" : "  [DIFF expected " + EXPECT_CLIENT + "]"));
 
-        bool buildOk = (nat == EXPECT_NATIVE || cli == EXPECT_CLIENT || rel == EXPECT_RELEASE);
-        bool ok = fileOk || buildOk;
-        W("  >>> VERSION RESULT : " + (ok ? "MATCH - runtime should work" : "MISMATCH - runtime hooks will NOT install on this build"));
+        // FileVersion is the executable identity the runtime was built against.
+        // native_build from the log confirms it; client_build is server-side and
+        // matches across builds, so it is never used to decide a match.
+        bool ok = fileOk && (nat == "" || nat == EXPECT_NATIVE);
+        W("  >>> VERSION RESULT : " + (ok ? "MATCH - runtime should work" : "MISMATCH - runtime hooks will NOT install on this build; installer must align Phoenix to " + EXPECT_FILEVER));
         W("");
     }
 

@@ -45,6 +45,25 @@ function Fetch($url, $dest, $label){
     Invoke-WebRequest -Uri $url -OutFile $dest -Headers $headers -TimeoutSec 600
 }
 function PhoenixInstalled { return (Test-Path $phoenix) }
+
+# The Phoenix build our bundled phoenix.dll was compiled against (its hooks
+# resolve native functions by byte signature, so a different Phoenix build
+# installs wrong addresses and crashes -- e.g. on opening Settings). Bump these
+# two in lockstep with the runtime asset whenever phoenix.dll is rebuilt.
+$script:ExpectedBuild   = '0.1.0.2383'
+$script:ExpectedRelease = '0.1.0-dev.20261129150504.gef01fa9'
+
+function Get-PhoenixBuild {
+    foreach ($k in @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DiscordPhoenix',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DiscordPhoenix',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\DiscordPhoenix')) {
+        try { $dv = (Get-ItemProperty -Path $k -Name DisplayVersion -ErrorAction Stop).DisplayVersion; if ($dv) { return [string]$dv } } catch {}
+    }
+    if (Test-Path $phoenix) { try { return [string](Get-Item $phoenix).VersionInfo.FileVersion } catch {} }
+    return ''
+}
+
 function Close-Phoenix {
     Get-Process Discord -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -like '*DiscordPhoenix*' } |
@@ -52,26 +71,69 @@ function Close-Phoenix {
     Start-Sleep -Milliseconds 900
 }
 
-function Do-InstallPhoenix {
-    if (PhoenixInstalled) { Log 'phoenix already installed'; return }
+# Locate the Phoenix setup that matches our runtime: the copy next to this
+# script first, then the release asset (pinned to ExpectedBuild), then any app copy.
+function Get-SetupPath {
+    $tmp = Join-Path $env:TEMP 'DiscordPhoenixSetup.exe'
+    $localSetup = Join-Path $PSScriptRoot 'DiscordPhoenixSetup.exe'
+    if (Test-Path $localSetup) {
+        if ($localSetup -ne $tmp) { try { Copy-Item $localSetup $tmp -Force } catch { Log "local setup copy fail: $($_.Exception.Message)" } }
+        Log 'setup: local (next to script)'
+        if (Test-Path $tmp) { return $tmp }
+    }
     $rel = Get-Release
     $url = Get-AssetUrl $rel @('DiscordPhoenixSetup\.exe$','PhoenixSetup.*\.exe$')
-    $tmp = Join-Path $env:TEMP 'DiscordPhoenixSetup.exe'
-    if ($url) {
-        Fetch $url $tmp 'DiscordPhoenixSetup.exe'
-    } elseif (Test-Path (Join-Path $local 'DiscordPhoenix\app\DiscordPhoenixSetup.exe')) {
-        $tmp = Join-Path $local 'DiscordPhoenix\app\DiscordPhoenixSetup.exe'
-    } else {
-        Log 'no phoenix setup available'; return
+    if ($url) { try { Fetch $url $tmp 'DiscordPhoenixSetup.exe'; return $tmp } catch { Log "setup download fail: $($_.Exception.Message)" } }
+    $appSetup = Join-Path $local 'DiscordPhoenix\app\DiscordPhoenixSetup.exe'
+    if (Test-Path $appSetup) { Log 'setup: existing app copy'; return $appSetup }
+    return $null
+}
+
+# Run the Phoenix setup quietly. It replaces the installed build with its own
+# payload and may relaunch itself, so poll for the install marker afterwards.
+function Invoke-SetupSilent($path) {
+    try { Log "setup run: --silent"; $p = Start-Process -FilePath $path -ArgumentList '--silent' -PassThru -ErrorAction Stop; $null = $p.WaitForExit(300000) }
+    catch { Log "setup error: $($_.Exception.Message)" }
+    for ($i = 0; $i -lt 120 -and -not (PhoenixInstalled); $i++) { Start-Sleep -Seconds 1 }
+    return (PhoenixInstalled)
+}
+
+function Do-InstallPhoenix {
+    if ((PhoenixInstalled) -and ((Get-PhoenixBuild) -eq $script:ExpectedBuild)) { Log 'phoenix already installed (correct build)'; return }
+    $setup = Get-SetupPath
+    if (-not $setup) { Log 'no phoenix setup available'; return }
+    try { $sv = (Get-Item $setup).VersionInfo.FileVersion; Log "setup build: $sv (expected $($script:ExpectedBuild))" } catch {}
+    Close-Phoenix
+    Invoke-SetupSilent $setup | Out-Null
+    Log "phoenix installed = $(PhoenixInstalled)  build = $(Get-PhoenixBuild)  expected = $($script:ExpectedBuild)"
+}
+
+# Guarantee the installed Phoenix is the exact build the runtime targets. If it
+# is missing or a different build, run the matching setup silently to align it,
+# then drop the cached hook locators so the runtime re-resolves for this build.
+function Do-EnsurePhoenix {
+    $want = $script:ExpectedBuild
+    $cur  = Get-PhoenixBuild
+    if ($cur -eq $want) { Log "phoenix build ok: $cur"; return $false }
+    Log "phoenix build '$cur' != expected '$want' -> aligning"
+    $setup = Get-SetupPath
+    if (-not $setup) { Log 'no phoenix setup available to align build'; return $false }
+    try { $sv = (Get-Item $setup).VersionInfo.FileVersion; Log "align setup build: $sv" } catch {}
+    Close-Phoenix
+    Invoke-SetupSilent $setup | Out-Null
+    $now = Get-PhoenixBuild
+    Log "phoenix build after align: $now (ok=$($now -eq $want))"
+    if ($now -eq $want) {
+        $lj = Join-Path $local 'DiscordPhoenix\sunbird\locators.json'
+        if (Test-Path $lj) { try { Remove-Item $lj -Force -ErrorAction Stop; Log 'cleared stale locators.json' } catch { Log "could not clear locators.json: $($_.Exception.Message)" } }
+        return $true
     }
-    Log "running phoenix setup: $tmp"
-    try { Start-Process -FilePath $tmp -Wait } catch { Log "setup error: $($_.Exception.Message)" }
-    for ($i = 0; $i -lt 180 -and -not (PhoenixInstalled); $i++) { Start-Sleep -Seconds 1 }
-    Log "phoenix installed = $(PhoenixInstalled)"
+    return $false
 }
 
 function Do-Patch {
     New-Item -ItemType Directory -Force -Path $install | Out-Null
+    Do-EnsurePhoenix | Out-Null
     Close-Phoenix
     $rel = Get-Release
 
