@@ -17,8 +17,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
-$repo    = 'NamsJr/InfCord'
-$local   = $env:LOCALAPPDATA
+$repo     = 'NamsJr/InfCord'
+$assetTag = 'runtime'   # release tag that holds the binaries (kept out of version releases)
+$local    = $env:LOCALAPPDATA
 $phoenix = Join-Path $local 'DiscordPhoenix\app\Discord.exe'
 $install = Join-Path $local 'InfCord'
 $plugins = Join-Path $local 'DiscordPhoenix\sunbird\plugins'
@@ -28,8 +29,9 @@ $headers = @{ 'User-Agent' = 'InfiniteCord'; 'Accept' = 'application/vnd.github+
 function Log($m){ try { Add-Content -Path $log -Value ("[{0}] {1}" -f (Get-Date -Format o), $m) } catch {} }
 
 function Get-Release {
-    try { return Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers -TimeoutSec 60 }
-    catch { Log "release lookup failed: $($_.Exception.Message)"; return $null }
+    # binaries live in the dedicated asset release, not the version release
+    try { return Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$assetTag" -Headers $headers -TimeoutSec 60 }
+    catch { Log "asset release lookup failed: $($_.Exception.Message)"; return $null }
 }
 function Get-AssetUrl($rel, [string[]]$patterns){
     if (-not $rel) { return $null }
