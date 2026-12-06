@@ -1,15 +1,32 @@
 @echo off
 REM language: batch, file: infcord/dist/Install-InfCord.cmd
-REM One-click installer bootstrap. Pulls Install-InfCord.ps1 from the GitHub repo
-REM and runs it; the installer then downloads InfCord.exe + phoenix.dll from the
-REM latest release. Safe to double-click; no admin needed for the install itself.
-setlocal
+REM One-click InfiniteCord installer. Shows only the status lines; all work
+REM runs silently through Install-InfCord.ps1 (fetched from the repo, which
+REM pulls the binaries from the latest GitHub release).
+setlocal enableextensions
+title InfiniteCord
 set "REPO=NamsJr/InfCord"
-set "URL=https://raw.githubusercontent.com/%REPO%/main/dist/Install-InfCord.ps1"
+set "PS1=%TEMP%\InfiniteCord-install.ps1"
+set "PSURL=https://raw.githubusercontent.com/%REPO%/main/dist/Install-InfCord.ps1"
+set "PHX=%LOCALAPPDATA%\DiscordPhoenix\app\Discord.exe"
 
-echo Installing InfCord from GitHub (%REPO%) ...
-echo.
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $s=Invoke-RestMethod -Uri '%URL%' -Headers @{'User-Agent'='InfCord-Installer'}; & ([ScriptBlock]::Create($s))"
-echo.
-pause
+echo Checking If Phoenix Is Installed
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue';try{[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;Invoke-WebRequest -UseBasicParsing -Uri '%PSURL%' -OutFile '%PS1%' -Headers @{'User-Agent'='InfiniteCord'}}catch{}" >nul 2>&1
+timeout /t 1 >nul
+
+if not exist "%PHX%" (
+    echo Installing Phoenix
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage install-phoenix >nul 2>&1
+)
+
+echo Patching Phoenix
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage patch >nul 2>&1
+
+echo Adding InfiniteVoid
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage add >nul 2>&1
+
+echo Starting.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage start >nul 2>&1
+
+timeout /t 2 >nul
+exit

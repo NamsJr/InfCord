@@ -31,16 +31,26 @@ into Phoenix and mounts plugin settings **inside User Settings**.
 
 ## Install
 
-Run, from `dist/`:
+Grab **`Install-InfCord.cmd`** from the latest release and double-click it. It
+shows only:
 
-1. **`Run-Allow-InfCord.bat`** *(as administrator, once)* — adds Defender folder
-   exclusions. The runtime hooks another process, so Defender flags the class;
-   the exclusion is the fix. (Undeclared ones get quarantined on write.)
-2. **`Run-Install-InfCord.bat`** — copies `InfCord.exe` + `phoenix.dll` to
-   `%LOCALAPPDATA%\InfCord`, creates the runtime home and plugin folder, copies
-   the bundled plugins, and drops a desktop shortcut.
-3. **`Run-InfCord.bat`** (or the desktop shortcut) — closes Phoenix, relaunches
-   it with the runtime injected.
+```
+Checking If Phoenix Is Installed
+Patching Phoenix
+Adding InfiniteVoid
+Starting.
+```
+
+If **Discord Phoenix** is not installed, it prints `Installing Phoenix` first and
+installs it, then continues. Under the hood it pulls `InfCord.exe` + `phoenix.dll`
+from the latest release into `%LOCALAPPDATA%\InfCord`, drops the runtime plugin,
+makes a desktop shortcut, and launches Phoenix with the runtime injected. The
+window closes itself when it is done.
+
+> The runtime hooks another process, so Defender may flag the class. If it gets
+> quarantined, add exclusions for `%LOCALAPPDATA%\InfCord` and
+> `%LOCALAPPDATA%\DiscordPhoenix` (this build is compiled locally to reduce the
+> false positive).
 
 ## Updates
 

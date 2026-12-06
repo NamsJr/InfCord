@@ -14,4 +14,5 @@ dist/infcord.dll
 # keep scripts + source + plugins
 !dist/*.ps1
 !dist/*.bat
+!dist/*.cmd
 !dist/plugins/*.js
