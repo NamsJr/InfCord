@@ -14,10 +14,10 @@ echo Checking If Phoenix Is Installed
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue';try{[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;Invoke-WebRequest -UseBasicParsing -Uri '%PSURL%' -OutFile '%PS1%' -Headers @{'User-Agent'='InfiniteCord'}}catch{}" >nul 2>&1
 timeout /t 1 >nul
 
-if not exist "%PHX%" (
-    echo Installing Phoenix
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage install-phoenix >nul 2>&1
-)
+echo Checking If Phoenix Is Up To Date
+
+echo Updating Phoenix
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage update-phoenix >nul 2>&1
 
 echo Patching Phoenix
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage patch >nul 2>&1

@@ -10,7 +10,7 @@
 #
 # ASCII-only on purpose: PowerShell 5.1 reads .ps1 as ANSI without a BOM.
 param(
-    [ValidateSet('all','install-phoenix','patch','add','start')]
+    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start')]
     [string]$Stage = 'all'
 )
 $ErrorActionPreference = 'Stop'
@@ -192,6 +192,7 @@ function Do-Start {
 Log "=== stage: $Stage ==="
 switch ($Stage) {
     'install-phoenix' { Do-InstallPhoenix }
+    'update-phoenix'  { Do-EnsurePhoenix | Out-Null }
     'patch'           { Do-Patch }
     'add'             { Do-Add }
     'start'           { Do-Start }
