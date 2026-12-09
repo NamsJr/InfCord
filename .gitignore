@@ -6,10 +6,13 @@
 
 # bundled runtime engine (EUPL-1.2; attached as a release asset, not versioned)
 dist/phoenix.dll
+dist/phoenix-*.dll
 
 # built binaries (shipped via GitHub Releases)
 dist/InfCord.exe
 dist/infcord.dll
+dist/DiscordPhoenixSetup.exe
+dist/InfiniteCordTest.exe
 
 # keep scripts + source + plugins
 !dist/*.ps1

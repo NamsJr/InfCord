@@ -10,7 +10,7 @@
 #
 # ASCII-only on purpose: PowerShell 5.1 reads .ps1 as ANSI without a BOM.
 param(
-    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start','ensure-shim')]
+    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start','ensure-shim','sync')]
     [string]$Stage = 'all'
 )
 $ErrorActionPreference = 'Stop'
@@ -66,6 +66,16 @@ function Get-PhoenixBuild {
     return ''
 }
 
+# The build actually running: when the shim is installed, app\Discord.exe is
+# ~150 KB and the real client lives in Discord.real.exe, so read its version.
+function Get-InstalledBuild {
+    $real = Join-Path (Split-Path $phoenix -Parent) 'Discord.real.exe'
+    if (Test-Path $real) {
+        try { $v = [string](Get-Item $real).VersionInfo.FileVersion; if ($v) { return $v } } catch {}
+    }
+    return (Get-PhoenixBuild)
+}
+
 function Close-Phoenix {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object { ($_.Name -eq 'Discord.exe' -or $_.Name -eq 'Discord.real.exe') -and $_.ExecutablePath -like '*DiscordPhoenix\app\*' } |
@@ -101,35 +111,29 @@ function Invoke-SetupSilent($path) {
 }
 
 function Do-InstallPhoenix {
-    if ((PhoenixInstalled) -and ((Get-PhoenixBuild) -eq $script:ExpectedBuild)) { Log 'phoenix already installed (correct build)'; return }
+    if (PhoenixInstalled) { Log "phoenix already installed: $(Get-InstalledBuild)"; return }
     $setup = Get-SetupPath
     if (-not $setup) { Log 'no phoenix setup available'; return }
-    try { $sv = (Get-Item $setup).VersionInfo.FileVersion; Log "setup build: $sv (expected $($script:ExpectedBuild))" } catch {}
+    try { $sv = (Get-Item $setup).VersionInfo.FileVersion; Log "setup build: $sv (baseline $($script:ExpectedBuild))" } catch {}
     Close-Phoenix
     Invoke-SetupSilent $setup | Out-Null
-    Log "phoenix installed = $(PhoenixInstalled)  build = $(Get-PhoenixBuild)  expected = $($script:ExpectedBuild)"
+    Log "phoenix installed = $(PhoenixInstalled)  build = $(Get-InstalledBuild)"
 }
 
-# Guarantee the installed Phoenix is the exact build the runtime targets. If it
-# is missing or a different build, run the matching setup silently to align it,
-# then drop the cached hook locators so the runtime re-resolves for this build.
+# Phoenix updates itself, so an existing install is left exactly as it is --
+# only a missing client is installed. That keeps the runtime and the loader in
+# step instead of silently downgrading a newer client to the bundled build.
 function Do-EnsurePhoenix {
-    $want = $script:ExpectedBuild
-    $cur  = Get-PhoenixBuild
-    if ($cur -eq $want) { Log "phoenix build ok: $cur"; return $false }
-    Log "phoenix build '$cur' != expected '$want' -> aligning"
+    if (PhoenixInstalled) { Log "phoenix build ok: $(Get-InstalledBuild)"; return $false }
+    Log 'phoenix missing -> installing baseline'
     $setup = Get-SetupPath
-    if (-not $setup) { Log 'no phoenix setup available to align build'; return $false }
-    try { $sv = (Get-Item $setup).VersionInfo.FileVersion; Log "align setup build: $sv" } catch {}
+    if (-not $setup) { Log 'no phoenix setup available to install'; return $false }
+    try { $sv = (Get-Item $setup).VersionInfo.FileVersion; Log "install setup build: $sv" } catch {}
     Close-Phoenix
     Invoke-SetupSilent $setup | Out-Null
-    $now = Get-PhoenixBuild
-    Log "phoenix build after align: $now (ok=$($now -eq $want))"
-    if ($now -eq $want) {
-        $lj = Join-Path $local 'DiscordPhoenix\sunbird\locators.json'
-        if (Test-Path $lj) { try { Remove-Item $lj -Force -ErrorAction Stop; Log 'cleared stale locators.json' } catch { Log "could not clear locators.json: $($_.Exception.Message)" } }
-        return $true
-    }
+    $now = Get-InstalledBuild
+    Log "phoenix build after install: $now"
+    if (PhoenixInstalled) { return $true }
     return $false
 }
 
@@ -177,6 +181,181 @@ function Do-EnsureShim {
     } catch { Log "shim install failed: $($_.Exception.Message)" }
 }
 
+# Keep Sunbird's own startup update check off: the shim updates the loader
+# before Phoenix starts, so the runtime's "update available" notice is noise.
+# The other keys (onboarded, auto_start, ...) are preserved.
+function Set-LauncherQuiet {
+    $conf = Join-Path $local 'DiscordPhoenix\sunbird\launcher.conf'
+    if (-not (Test-Path $conf)) { return }
+    try {
+        $lines = @(Get-Content $conf)
+        $has = $false
+        $out = @()
+        foreach ($line in $lines) {
+            if ($line -match '^\s*auto_update\s*=') { $has = $true; $out += 'auto_update=false' }
+            else { $out += $line }
+        }
+        if (-not $has) { $out += 'auto_update=false' }
+        Set-Content -Path $conf -Value $out -Encoding ASCII
+        Log 'launcher.conf: auto_update=false (shim owns loader updates)'
+    } catch { Log "launcher.conf update failed: $($_.Exception.Message)" }
+}
+
+# Sunbird's runtime shows a Discord-build notice (installed != supported) and an
+# update prompt once per supported build. Pre-seeding their "first time" flags
+# with the current supported build suppresses both without patching the runtime.
+function Seed-NoticeFlags {
+    $sb = Join-Path $local 'DiscordPhoenix\sunbird'
+    if (-not (Test-Path $sb)) { return }
+    $supported = $null
+    try {
+        $j = Invoke-RestMethod -Uri 'https://update.sunbird.tools/discord.json' -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 20
+        if ($j.desktop -and $j.desktop.windows) { $supported = [string]$j.desktop.windows }
+    } catch {}
+    if (-not $supported) { $supported = Get-InstalledBuild }
+    if (-not $supported) { return }
+    try {
+        Set-Content -Path (Join-Path $sb 'discord-build-notice.shown') -Value $supported -Encoding ASCII -NoNewline
+        Set-Content -Path (Join-Path $sb 'discord-update.prompted') -Value $supported -Encoding ASCII -NoNewline
+        Log "notice flags seeded for $supported"
+    } catch { Log "notice seed failed: $($_.Exception.Message)" }
+}
+
+# Pick the loader that matches the installed Phoenix build from the runtime
+# manifest and install it when its SHA-256 differs from the local copy. The
+# manifest maps exact builds first and falls back to "default", so a Phoenix
+# update can move to the current official loader without a new release here.
+function Do-Sync {
+    $build = Get-InstalledBuild
+    $appDir = Split-Path $phoenix -Parent
+    $real  = Join-Path $appDir 'Discord.real.exe'
+    $dll   = Join-Path $install 'phoenix.dll'
+    $state = Join-Path $install '.sync-state'
+    New-Item -ItemType Directory -Force -Path $install | Out-Null
+
+    $idFile = Join-Path $install '.loader-id'
+    $localId = ''
+    if (Test-Path $idFile) { try { $localId = (Get-Content $idFile -Raw).Trim() } catch {} }
+
+    # A build that needs a pinned, matched loader is listed in the manifest.
+    $pinned = $null
+    $rel = Get-Release
+    $mu = Get-AssetUrl $rel @('^manifest\.json$')
+    if ($mu) {
+        try {
+            $m = Invoke-RestMethod -Uri $mu -Headers $headers -TimeoutSec 30
+            if ($m -and $m.pinned -and $build) {
+                $names = @($m.pinned.PSObject.Properties.Name)
+                if ($names -contains $build) { $pinned = $m.pinned.$build }
+            }
+        } catch { Log "manifest read failed: $($_.Exception.Message)" }
+    }
+
+    $installed = $true
+    if ($pinned -and $pinned.url -and $pinned.sha256) {
+        $want = ([string]$pinned.sha256).ToLower()
+        $wantId = 'pinned:{0}:{1}' -f $build, $pinned.version
+        $cur = $null
+        if (Test-Path $dll) { try { $cur = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLower() } catch {} }
+        if ($cur -ne $want -or $localId -ne $wantId) {
+            Log "loader sync: build $build needs pinned $($pinned.version)"
+            $installed = Install-LoaderFile $pinned.url $want $wantId $pinned.version $null
+        } else { Log "loader current: pinned $($pinned.version) for build $build" }
+    } else {
+        # Every other build uses the current official Sunbird loader. Its
+        # identity and CRC-32 come from version.json, so this tracks new
+        # releases without editing our manifest.
+        try {
+            $vj = Invoke-RestMethod -Uri 'https://assets.sunbird.tools/version.json' -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 30
+            $oid = [string]$vj.loader
+            $ocrc = $null
+            try { $ocrc = [uint32]$vj.loader_crcs.'phoenix-windows-x86_64.dll' } catch {}
+            $wantId = 'official:' + $oid
+            if ($oid -and $localId -ne $wantId) {
+                Log "loader sync: official $oid"
+                $u = 'https://assets.sunbird.tools/plugins/phoenix-windows-x86_64.dll'
+                $installed = Install-LoaderFile $u '' $wantId $oid $ocrc
+            } else { Log "loader current: official $oid for build $build" }
+        } catch { Log "official loader check failed: $($_.Exception.Message)" }
+    }
+
+    Set-LauncherQuiet
+    Seed-NoticeFlags
+
+    # Stamp the client binary the sync ran against; the shim re-syncs when it
+    # changes (a Phoenix update) or after six hours.
+    $size = 0; $mtime = 0
+    $probe = $real
+    if (-not (Test-Path $probe)) { $probe = $phoenix }
+    if (Test-Path $probe) {
+        $fi = Get-Item $probe
+        $size = [int64]$fi.Length
+        try { $mtime = [int64](([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeSeconds()) } catch { $mtime = 0 }
+    }
+    $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+    if ($installed) {
+        Set-Content -Path $state -Value ("ts={0}`nsize={1}`nmtime={2}`nbuild={3}" -f $ts, $size, $mtime, $build) -Encoding ASCII
+        Log "sync stamped: build=$build size=$size mtime=$mtime"
+    } else {
+        Log 'sync incomplete; retrying on next launch'
+    }
+}
+
+# CRC-32 (IEEE) in pure PowerShell; used to verify the official loader against
+# the CRC version.json publishes. uint64 math keeps PowerShell 5.1 from sign
+# -extending uint32 values.
+function Get-Crc32([byte[]]$bytes) {
+    $table = New-Object 'uint32[]' 256
+    for ($i = 0; $i -lt 256; $i++) {
+        [uint64]$c = [uint64]$i
+        for ($k = 0; $k -lt 8; $k++) {
+            if (($c -band 1) -ne 0) { $c = [uint64]3988292384 -bxor ($c -shr 1) }
+            else { $c = $c -shr 1 }
+        }
+        $table[$i] = [uint32]($c -band 0xFFFFFFFF)
+    }
+    [uint64]$crc = 4294967295
+    foreach ($x in $bytes) {
+        $idx = [int](($crc -bxor [uint64]$x) -band 0xFF)
+        $crc = ([uint64]$table[$idx]) -bxor ($crc -shr 8)
+    }
+    return [uint32](($crc -bxor 4294967295) -band 4294967295)
+}
+
+# Download a loader to a temp path, verify it (SHA-256 when known, otherwise PE
+# magic + optional CRC-32), keep the previous copy as phoenix.dll.bak, and swap
+# it in. Returns $true on success.
+function Install-LoaderFile($url, $sha, $id, $version, $crc) {
+    $dll = Join-Path $install 'phoenix.dll'
+    $tmp = "$dll.new"
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $tmp -Headers $headers -TimeoutSec 600
+        if ($sha) {
+            $got = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $sha) { throw "sha256 mismatch (got $got)" }
+        } else {
+            $bytes = [IO.File]::ReadAllBytes($tmp)
+            if ($bytes.Length -lt 1MB -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'not a PE image' }
+            if ($null -ne $crc) {
+                $got = Get-Crc32 $bytes
+                if ([uint32]$got -ne [uint32]$crc) { throw ("crc32 mismatch (got {0} want {1})" -f $got, $crc) }
+            }
+        }
+        if (Test-Path $dll) { Copy-Item $dll "$dll.bak" -Force -ErrorAction SilentlyContinue }
+        Move-Item $tmp $dll -Force
+        Set-Content -Path (Join-Path $install '.loader-id') -Value $id -Encoding ASCII -NoNewline
+        $lj = Join-Path $local 'DiscordPhoenix\sunbird\locators.json'
+        if (Test-Path $lj) { Remove-Item $lj -Force -ErrorAction SilentlyContinue }
+        Log "loader sync: installed $version"
+        return $true
+    } catch {
+        $line = $_.InvocationInfo.ScriptLineNumber
+        Log ("loader sync failed: {0} (line {1})" -f $_.Exception.Message, $line)
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+
 function Do-Patch {
     New-Item -ItemType Directory -Force -Path $install | Out-Null
     Do-EnsurePhoenix | Out-Null
@@ -194,27 +373,27 @@ function Do-Patch {
 
     $dllDest  = Join-Path $install 'phoenix.dll'
     $dllLocal = Join-Path $PSScriptRoot 'phoenix.dll'
-    if (Test-Path $dllLocal) {
-        Copy-Item $dllLocal $dllDest -Force; Log 'phoenix.dll (local)'
-    } else {
-        $u = Get-AssetUrl $rel @('phoenix\.dll$','phoenix.*\.dll$')
-        if ($u) { Fetch $u $dllDest 'phoenix.dll' } else { Log 'no phoenix.dll asset' }
-    }
+    if (-not (Test-Path $dllDest)) {
+        # Nothing installed yet: seed with the bundled loader. The sync stage
+        # (and every shim launch) replaces it with the build-matched one.
+        if (Test-Path $dllLocal) {
+            Copy-Item $dllLocal $dllDest -Force; Log 'phoenix.dll (local seed)'
+        } else {
+            $u = Get-AssetUrl $rel @('phoenix\.dll$','phoenix.*\.dll$')
+            if ($u) { Fetch $u $dllDest 'phoenix.dll' } else { Log 'no phoenix.dll asset' }
+        }
+    } else { Log 'phoenix.dll present (sync keeps it current)' }
 
     Do-EnsureShim
+    Do-Sync
 }
 
 function Do-Add {
     New-Item -ItemType Directory -Force -Path $plugins | Out-Null
-    $rel = Get-Release
-    $pluginDest  = Join-Path $plugins 'infcord-updater.js'
-    $pluginLocal = Join-Path $PSScriptRoot 'plugins\infcord-updater.js'
-    if (Test-Path $pluginLocal) {
-        Copy-Item $pluginLocal $pluginDest -Force; Log 'plugin (local)'
-    } else {
-        $u = Get-AssetUrl $rel @('infcord-updater\.js$')
-        if (-not $u) { $u = "https://raw.githubusercontent.com/$repo/main/dist/plugins/infcord-updater.js" }
-        try { Fetch $u $pluginDest 'plugin' } catch { Log "plugin fail: $($_.Exception.Message)" }
+    # The old updater plugin showed "update available" toasts. The shim now
+    # updates the loader silently before launch, so the plugin is removed.
+    foreach ($stale in @((Join-Path $plugins 'infcord-updater.js'), (Join-Path $local 'DiscordPhoenix\sunbird\storage\infcord-updater.json'))) {
+        if (Test-Path $stale) { try { Remove-Item $stale -Force -ErrorAction Stop; Log "removed $([IO.Path]::GetFileName($stale))" } catch {} }
     }
     try {
         $ws = New-Object -ComObject WScript.Shell
@@ -226,15 +405,32 @@ function Do-Add {
         Log 'shortcut created'
     } catch { Log "shortcut fail: $($_.Exception.Message)" }
 
-    # persist the installer so a logon task can re-apply the shim after updates/reboots
+    # Persist the worker and register the two logon entries: ensure-shim
+    # re-applies the shim, and the watchdog re-applies it within a minute of a
+    # Phoenix update restoring the vanilla client.
     try {
         $ps1self = Join-Path $install 'Install-InfCord.ps1'
         Copy-Item $PSCommandPath $ps1self -Force
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         $runCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $ps1self + '" -Stage ensure-shim'
         Set-ItemProperty -Path $runKey -Name 'InfiniteCordShim' -Value $runCmd -Force
-        Log 'logon self-heal (HKCU Run) registered'
-    } catch { Log "logon self-heal setup fail: $($_.Exception.Message)" }
+        $watchExe = Join-Path $install 'InfCord.exe'
+        Set-ItemProperty -Path $runKey -Name 'InfiniteCordWatch' -Value ('"' + $watchExe + '" --watch') -Force
+        Log 'logon self-heal + watchdog registered (HKCU Run)'
+    } catch { Log "logon setup fail: $($_.Exception.Message)" }
+
+    Set-LauncherQuiet
+    Seed-NoticeFlags
+
+    # Start the watchdog now if it is not already running.
+    try {
+        $running = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq 'InfCord.exe' -and $_.CommandLine -like '*--watch*' }
+        if (-not $running) {
+            Start-Process -FilePath (Join-Path $install 'InfCord.exe') -ArgumentList '--watch' -WindowStyle Hidden
+            Log 'watchdog started'
+        } else { Log 'watchdog already running' }
+    } catch { Log "watchdog start fail: $($_.Exception.Message)" }
 }
 
 function Do-Start {
@@ -242,7 +438,8 @@ function Do-Start {
     $discord = Join-Path $appDir 'Discord.exe'
     $real    = Join-Path $appDir 'Discord.real.exe'
     if ((Test-Path $real) -and (Test-Path $discord)) {
-        Log 'launching Phoenix via shim (auto-inject)'
+        # The shim syncs the loader and injects before the client starts.
+        Log 'launching Phoenix via shim (sync + auto-inject)'
         Start-Process -FilePath $discord -WorkingDirectory $appDir -WindowStyle Hidden
     } else {
         $exe = Join-Path $install 'InfCord.exe'
@@ -263,5 +460,6 @@ switch ($Stage) {
     'add'             { Do-Add }
     'start'           { Do-Start }
     'ensure-shim'     { Do-EnsureShim }
+    'sync'            { Do-Sync }
     'all'             { Do-InstallPhoenix; Do-Patch; Do-Add; Do-Start }
 }

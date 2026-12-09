@@ -1,0 +1,10 @@
+{
+    "schema":  1,
+    "pinned":  {
+                   "0.1.0.2383":  {
+                                      "version":  "0.6.9",
+                                      "url":  "https://github.com/NamsJr/InfCord/releases/download/runtime/phoenix-0.6.9-2383.dll",
+                                      "sha256":  "dd5a5afd50dcec859def372d627095785aa514e39d6f93d9b5a09df9f25f2d5f"
+                                  }
+               }
+}
