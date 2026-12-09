@@ -11,6 +11,7 @@ dist/phoenix-*.dll
 # built binaries (shipped via GitHub Releases)
 dist/InfCord.exe
 dist/infcord.dll
+dist/Install-InfCord.exe
 dist/DiscordPhoenixSetup.exe
 dist/InfiniteCordTest.exe
 
