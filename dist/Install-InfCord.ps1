@@ -10,7 +10,7 @@
 #
 # ASCII-only on purpose: PowerShell 5.1 reads .ps1 as ANSI without a BOM.
 param(
-    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start')]
+    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start','ensure-shim')]
     [string]$Stage = 'all'
 )
 $ErrorActionPreference = 'Stop'
@@ -67,10 +67,10 @@ function Get-PhoenixBuild {
 }
 
 function Close-Phoenix {
-    Get-Process Discord -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -like '*DiscordPhoenix*' } |
-        ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch {} }
-    Start-Sleep -Milliseconds 900
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Name -eq 'Discord.exe' -or $_.Name -eq 'Discord.real.exe') -and $_.ExecutablePath -like '*DiscordPhoenix\app\*' } |
+        ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }
+    Start-Sleep -Milliseconds 1200
 }
 
 # Locate the Phoenix setup that matches our runtime: the copy next to this
@@ -133,6 +133,50 @@ function Do-EnsurePhoenix {
     return $false
 }
 
+function PhoenixRunning {
+    [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Name -eq 'Discord.exe' -or $_.Name -eq 'Discord.real.exe') -and $_.ExecutablePath -like '*DiscordPhoenix\app\*' })
+}
+
+# Turn app\Discord.exe into our shim so every launch auto-injects. The real
+# Phoenix binary is preserved beside it as Discord.real.exe. Idempotent and
+# update-safe: a large app\Discord.exe is real Phoenix (~hundreds of MB), a tiny
+# one is the shim (~150 KB), so an update that restores vanilla is detected and
+# re-preserved instead of being overwritten.
+function Do-EnsureShim {
+    $appDir  = Split-Path $phoenix -Parent
+    $discord = Join-Path $appDir 'Discord.exe'
+    $real    = Join-Path $appDir 'Discord.real.exe'
+    $shimSrc = Join-Path $install 'InfCord.exe'
+    if (-not (Test-Path $shimSrc)) { Log 'shim source missing (InfCord.exe), skip'; return }
+    if (-not (Test-Path $discord))  { Log 'app Discord.exe missing, skip shim'; return }
+    if (PhoenixRunning) { Log 'phoenix running; defer shim ensure'; return }
+
+    $len = (Get-Item $discord).Length
+    $looksReal = ($len -gt 10MB)
+    $realExists = (Test-Path $real)
+
+    if (-not $realExists) {
+        # first install: current app\Discord.exe is the real Phoenix -> preserve it
+        try { Copy-Item $discord $real -Force } catch { Log "could not preserve real: $($_.Exception.Message)"; return }
+    } elseif ($looksReal) {
+        # an update put vanilla back at app\Discord.exe -> refresh real, then shim
+        try { Copy-Item $discord $real -Force } catch { Log "could not refresh real: $($_.Exception.Message)"; return }
+    }
+    # if real exists and app\Discord.exe is small, it is already a shim; never touch real.
+
+    try {
+        $srcHash = (Get-FileHash $shimSrc -Algorithm SHA256).Hash
+        $curHash = $null; try { $curHash = (Get-FileHash $discord -Algorithm SHA256).Hash } catch {}
+        if ($curHash -ne $srcHash) {
+            Copy-Item $shimSrc $discord -Force
+            Log 'shim installed/updated (app\Discord.exe -> InfCord shim)'
+        } else {
+            Log 'shim already current'
+        }
+    } catch { Log "shim install failed: $($_.Exception.Message)" }
+}
+
 function Do-Patch {
     New-Item -ItemType Directory -Force -Path $install | Out-Null
     Do-EnsurePhoenix | Out-Null
@@ -156,6 +200,8 @@ function Do-Patch {
         $u = Get-AssetUrl $rel @('phoenix\.dll$','phoenix.*\.dll$')
         if ($u) { Fetch $u $dllDest 'phoenix.dll' } else { Log 'no phoenix.dll asset' }
     }
+
+    Do-EnsureShim
 }
 
 function Do-Add {
@@ -179,15 +225,33 @@ function Do-Add {
         $sc.Save()
         Log 'shortcut created'
     } catch { Log "shortcut fail: $($_.Exception.Message)" }
+
+    # persist the installer so a logon task can re-apply the shim after updates/reboots
+    try {
+        $ps1self = Join-Path $install 'Install-InfCord.ps1'
+        Copy-Item $PSCommandPath $ps1self -Force
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        $runCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $ps1self + '" -Stage ensure-shim'
+        Set-ItemProperty -Path $runKey -Name 'InfiniteCordShim' -Value $runCmd -Force
+        Log 'logon self-heal (HKCU Run) registered'
+    } catch { Log "logon self-heal setup fail: $($_.Exception.Message)" }
 }
 
 function Do-Start {
-    $exe = Join-Path $install 'InfCord.exe'
-    if (Test-Path $exe) {
-        Log 'launching InfCord.exe'
-        Start-Process -FilePath $exe -WorkingDirectory $install -WindowStyle Hidden
+    $appDir  = Split-Path $phoenix -Parent
+    $discord = Join-Path $appDir 'Discord.exe'
+    $real    = Join-Path $appDir 'Discord.real.exe'
+    if ((Test-Path $real) -and (Test-Path $discord)) {
+        Log 'launching Phoenix via shim (auto-inject)'
+        Start-Process -FilePath $discord -WorkingDirectory $appDir -WindowStyle Hidden
     } else {
-        Log 'InfCord.exe missing at start'
+        $exe = Join-Path $install 'InfCord.exe'
+        if (Test-Path $exe) {
+            Log 'launching InfCord.exe'
+            Start-Process -FilePath $exe -WorkingDirectory $install -WindowStyle Hidden
+        } else {
+            Log 'InfCord.exe missing at start'
+        }
     }
 }
 
@@ -198,5 +262,6 @@ switch ($Stage) {
     'patch'           { Do-Patch }
     'add'             { Do-Add }
     'start'           { Do-Start }
+    'ensure-shim'     { Do-EnsureShim }
     'all'             { Do-InstallPhoenix; Do-Patch; Do-Add; Do-Start }
 }

@@ -1,9 +1,15 @@
 // language: Rust, file: loader/src/main.rs
-// InfCord launcher/injector. Closes any running *Phoenix* (matched by full
-// image path, so a normal Discord install is never touched), starts Phoenix
-// suspended, and injects the payload DLL via an APC on the suspended main
-// thread — the sequence Sunbird's loader needs so its hooks install before
-// Phoenix's entry point. Payload defaults to phoenix.dll next to this exe.
+// InfCord launcher/injector AND persistent shim.
+//
+// Two roles, one binary:
+//   1) Launcher (normal): closes running *Phoenix* (matched by full image path,
+//      so a normal Discord install is never touched), starts Phoenix suspended,
+//      and injects the payload DLL via an APC on the suspended main thread.
+//   2) Shim: when this exe is copied to ...\DiscordPhoenix\app\Discord.exe and
+//      the real binary sits beside it as Discord.real.exe, every launch of
+//      Phoenix goes through here, which starts Discord.real.exe suspended,
+//      injects the payload, and resumes. Invisible to the user, applied on
+//      every launch with no manual step.
 //
 //   InfCord                       -> close running Phoenix, launch+inject phoenix.dll
 //   InfCord [target] [dll]        -> explicit paths
@@ -11,7 +17,7 @@
 //   InfCord --pid <N> [dll]       -> inject into an already-running process
 #![allow(non_snake_case, non_camel_case_types)]
 
-use std::ffi::{c_void, OsStr};
+use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -90,16 +96,23 @@ fn wide(s: &str) -> Vec<u16> {
     wide_os(OsStr::new(s))
 }
 
+/// Payload: prefers the persistent copy the installer drops in %LOCALAPPDATA%\InfCord,
+/// so it works the same whether we run as the launcher or as the shim in app\.
+fn payload_path() -> PathBuf {
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(base).join("InfCord").join("phoenix.dll");
+        if p.exists() {
+            return p;
+        }
+    }
+    std::env::current_exe().ok()
+        .and_then(|e| e.parent().map(|d| d.join("phoenix.dll")))
+        .unwrap_or_else(|| PathBuf::from("phoenix.dll"))
+}
+
 fn default_target() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
     PathBuf::from(base).join("DiscordPhoenix").join("app").join("Discord.exe")
-}
-
-fn dll_default() -> PathBuf {
-    std::env::current_exe().ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("phoenix.dll")
 }
 
 fn exe_name_of(entry: &ProcessEntry32W) -> String {
@@ -122,10 +135,15 @@ fn image_path(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..size as usize]))
 }
 
-/// Terminate only processes whose full image path matches `target` exactly.
-/// A normal Discord install lives under a different path, so it is untouched.
+/// Terminate only processes whose image lives in the same folder as `target`
+/// (Discord.exe or Discord.real.exe under ...\DiscordPhoenix\app). A normal
+/// Discord install is under a different folder, so it is untouched, and the
+/// helper exes (DiscordHookHelper*) are not matched.
 fn close_running_phoenix(target: &Path) {
-    let target_str = target.to_string_lossy().to_lowercase();
+    let app_dir = match target.parent() {
+        Some(p) => p.to_string_lossy().to_lowercase(),
+        None => return,
+    };
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap as isize == -1 {
         return;
@@ -134,10 +152,14 @@ fn close_running_phoenix(target: &Path) {
     entry.dwSize = std::mem::size_of::<ProcessEntry32W>() as u32;
     let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
     while more {
-        if exe_name_of(&entry).eq_ignore_ascii_case("Discord.exe") {
+        let name = exe_name_of(&entry);
+        if name.eq_ignore_ascii_case("Discord.exe") || name.eq_ignore_ascii_case("Discord.real.exe") {
             let pid = entry.th32ProcessID;
             if let Some(path) = image_path(pid) {
-                if path.to_lowercase() == target_str {
+                let parent = Path::new(&path).parent()
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if parent == app_dir {
                     let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
                     if !h.is_null() {
                         println!("  closing running Phoenix pid {} ({})", pid, path);
@@ -188,8 +210,7 @@ unsafe fn inject_apc(hproc: HANDLE, hthread: HANDLE, dll: &Path) -> bool {
     true
 }
 
-/// Inject into an already-running process via CreateRemoteThread. Fine for a
-/// plain payload; a loader that bootstraps from an APC wants `inject_apc`.
+/// Inject into an already-running process via CreateRemoteThread.
 unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
     let Some(remote) = push_path(hproc, dll) else { return false; };
     let k32 = GetModuleHandleW(wide("kernel32.dll").as_ptr());
@@ -209,7 +230,165 @@ unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
     true
 }
 
+// ---- shim plumbing ---------------------------------------------------------
+
+/// True when this exe sits at ...\DiscordPhoenix\app\Discord.exe.
+fn is_phoenix_app_exe(cur: &Path) -> bool {
+    let name_ok = cur.file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Discord.exe"))
+        .unwrap_or(false);
+    let app_ok = cur.parent().and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("app"))
+        .unwrap_or(false);
+    let phx_ok = cur.parent().and_then(|p| p.parent()).and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("DiscordPhoenix"))
+        .unwrap_or(false);
+    name_ok && app_ok && phx_ok
+}
+
+/// True when `target` is our shim (app\Discord.exe with Discord.real.exe beside it).
+fn is_shim_target(target: &Path) -> bool {
+    match (target.file_name(), target.parent()) {
+        (Some(n), Some(dir)) => {
+            n.to_string_lossy().eq_ignore_ascii_case("Discord.exe")
+                && dir.join("Discord.real.exe").exists()
+        }
+        _ => false,
+    }
+}
+
+/// Helper/child invocations that must NOT be injected (pass straight through).
+fn is_helper_arg(s: &str) -> bool {
+    s.starts_with("--type=")
+        || s.starts_with("--utility-sub-type")
+        || s.starts_with("--crash")
+        || s == "--phoenix-setup-quit"
+        || s == "--uninstall"
+        || s == "--from-temp"
+}
+
+fn should_inject(args: &[OsString]) -> bool {
+    for a in args {
+        if let Some(s) = a.to_str() {
+            if is_helper_arg(s) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Append a properly quoted Windows argument (wide) to `buf`.
+fn append_quoted(buf: &mut Vec<u16>, arg: &OsStr) {
+    let w: Vec<u16> = arg.encode_wide().collect();
+    let needs = w.is_empty() || w.iter().any(|&c| c == 32 || c == 9 || c == 34);
+    if !needs {
+        buf.extend_from_slice(&w);
+        return;
+    }
+    buf.push(b'"' as u16);
+    let mut i = 0;
+    while i < w.len() {
+        let mut bs = 0;
+        while i < w.len() && w[i] == b'\\' as u16 {
+            bs += 1;
+            i += 1;
+        }
+        if i == w.len() {
+            for _ in 0..(bs * 2) {
+                buf.push(b'\\' as u16);
+            }
+            break;
+        } else if w[i] == b'"' as u16 {
+            for _ in 0..(bs * 2 + 1) {
+                buf.push(b'\\' as u16);
+            }
+            buf.push(b'"' as u16);
+            i += 1;
+        } else {
+            for _ in 0..bs {
+                buf.push(b'\\' as u16);
+            }
+            buf.push(w[i]);
+            i += 1;
+        }
+    }
+    buf.push(b'"' as u16);
+}
+
+fn build_cmdline(real: &Path, args: &[OsString]) -> Vec<u16> {
+    let mut buf = Vec::new();
+    append_quoted(&mut buf, real.as_os_str());
+    for a in args {
+        buf.push(b' ' as u16);
+        append_quoted(&mut buf, a);
+    }
+    buf.push(0);
+    buf
+}
+
+/// Start `real` (optionally suspended + injected) and return whether we injected.
+fn start_real(real: &Path, args: &[OsString], inject: bool, dll: &Path) -> bool {
+    let mut cmd = build_cmdline(real, args);
+    let cwd = real.parent().map(|p| wide_os(p.as_os_str())).unwrap_or_else(|| wide("."));
+    let app = wide_os(real.as_os_str());
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+    let flags = if inject { CREATE_SUSPENDED } else { 0 };
+    let ok = unsafe {
+        CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(),
+            0, flags, std::ptr::null_mut(), cwd.as_ptr(), &mut si, &mut pi)
+    };
+    if ok == 0 {
+        eprintln!("CreateProcessW failed (err {})", unsafe { GetLastError() });
+        std::process::exit(3);
+    }
+    let mut injected = false;
+    if inject {
+        injected = unsafe { inject_apc(pi.hProcess, pi.hThread, dll) };
+        if !injected {
+            // thread is still suspended; let Phoenix run unpatched rather than hang
+            unsafe { ResumeThread(pi.hThread); }
+        }
+    }
+    unsafe { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    injected
+}
+
+/// Shim role: launch Discord.real.exe (suspended + injected unless it is a helper
+/// invocation), then exit. The real process runs independently.
+fn run_shim(cur: &Path, real: &Path, dll: &Path) -> ! {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let inject = should_inject(&args) && dll.exists();
+    println!("InfCord shim: {} -> {}", cur.display(), real.display());
+    let injected = start_real(real, &args, inject, dll);
+    println!("{}", if inject {
+        if injected { "injected (APC), Phoenix resumed" } else { "injection failed; launched unpatched" }
+    } else {
+        "launched (no injection)"
+    });
+    std::process::exit(0);
+}
+
 fn main() {
+    let cur = std::env::current_exe().ok();
+
+    // Role 1: shim, when placed at ...\DiscordPhoenix\app\Discord.exe.
+    if let Some(cur) = cur.as_deref() {
+        if is_phoenix_app_exe(cur) {
+            let real = cur.parent().unwrap().join("Discord.real.exe");
+            if real.exists() {
+                let dll = payload_path();
+                run_shim(cur, &real, &dll);
+            } else {
+                // shim installed but the real binary is gone; never recurse into self
+                eprintln!("InfCord shim: Discord.real.exe missing next to {}. Reinstall Phoenix.", cur.display());
+                std::process::exit(5);
+            }
+        }
+    }
+
     let mut args = std::env::args_os().skip(1).peekable();
 
     // --pid N [dll] : inject into a running process
@@ -218,7 +397,7 @@ fn main() {
         let pid: u32 = args.next()
             .and_then(|s| s.to_str().and_then(|x| x.parse().ok()))
             .unwrap_or_else(|| { eprintln!("usage: InfCord --pid <pid> [dll]"); std::process::exit(2) });
-        let dll = args.next().map(PathBuf::from).unwrap_or_else(dll_default);
+        let dll = args.next().map(PathBuf::from).unwrap_or_else(payload_path);
         println!("InfCord: injecting (remote thread) into pid {}  payload {}", pid, dll.display());
         let h = unsafe { OpenProcess(0x001F_FFFF, 0, pid) };
         if h.is_null() {
@@ -238,7 +417,15 @@ fn main() {
     }
 
     let target = args.next().map(PathBuf::from).unwrap_or_else(default_target);
-    let dll = args.next().map(PathBuf::from).unwrap_or_else(dll_default);
+
+    // If the target is already our shim, launch it normally and let it inject.
+    if is_shim_target(&target) {
+        println!("InfCord: target is the shim; launching it (it self-injects)");
+        start_real(&target, &[], false, &payload_path());
+        std::process::exit(0);
+    }
+
+    let dll = args.next().map(PathBuf::from).unwrap_or_else(payload_path);
     println!("InfCord launcher\n  target : {}\n  payload: {}", target.display(), dll.display());
     if !target.exists() {
         eprintln!("target not found: {}", target.display());
@@ -255,24 +442,11 @@ fn main() {
         close_running_phoenix(&target);
     }
 
-    let cwd = target.parent().map(|p| wide_os(p.as_os_str())).unwrap_or_else(|| wide("."));
-    let app = wide_os(target.as_os_str());
-    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
-    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-    let ok = unsafe { CreateProcessW(app.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(),
-        std::ptr::null_mut(), 0, CREATE_SUSPENDED, std::ptr::null_mut(), cwd.as_ptr(), &mut si, &mut pi) };
-    if ok == 0 {
-        eprintln!("CreateProcessW failed (err {})", unsafe { GetLastError() });
-        std::process::exit(3);
-    }
-    println!("  started Phoenix pid {}", pi.dwProcessId);
-    let ok = unsafe { inject_apc(pi.hProcess, pi.hThread, &dll) };
-    unsafe { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
-    println!("{}", if ok {
+    let injected = start_real(&target, &[], true, &dll);
+    println!("{}", if injected {
         "injected (APC), Phoenix resumed — runtime loading"
     } else {
         "injection failed"
     });
-    std::process::exit(if ok { 0 } else { 4 });
+    std::process::exit(if injected { 0 } else { 4 });
 }
