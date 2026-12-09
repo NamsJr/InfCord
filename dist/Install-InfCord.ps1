@@ -10,7 +10,7 @@
 #
 # ASCII-only on purpose: PowerShell 5.1 reads .ps1 as ANSI without a BOM.
 param(
-    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start','ensure-shim','sync')]
+    [ValidateSet('all','install-phoenix','update-phoenix','patch','add','start','ensure-shim','sync','plugins')]
     [string]$Stage = 'all'
 )
 $ErrorActionPreference = 'Stop'
@@ -388,6 +388,51 @@ function Do-Patch {
     Do-Sync
 }
 
+# Install one Sunbird component plugin from the site, verified against the
+# CRC-32 version.json publishes (`wasm_plugins`).
+function Ensure-Plugin($name, $crc) {
+    $dest = Join-Path $plugins "$name.wasm"
+    if (Test-Path $dest) {
+        try {
+            $have = Get-Crc32 ([IO.File]::ReadAllBytes($dest))
+            if ($null -eq $crc -or [uint32]$have -eq [uint32]$crc) { Log "plugin $name current"; return }
+        } catch {}
+    }
+    $tmp = "$dest.new"
+    try {
+        Invoke-WebRequest -Uri "https://assets.sunbird.tools/plugins/$name.wasm" -OutFile $tmp -Headers $headers -TimeoutSec 300
+        $bytes = [IO.File]::ReadAllBytes($tmp)
+        # wasm component magic: 00 61 73 6D
+        if ($bytes.Length -lt 8 -or $bytes[0] -ne 0 -or $bytes[1] -ne 0x61 -or $bytes[2] -ne 0x73 -or $bytes[3] -ne 0x6D) {
+            throw 'not a wasm component'
+        }
+        if ($null -ne $crc) {
+            $got = Get-Crc32 $bytes
+            if ([uint32]$got -ne [uint32]$crc) { throw ("crc32 mismatch (got {0} want {1})" -f $got, $crc) }
+        }
+        Move-Item $tmp $dest -Force
+        Log "plugin installed: $name"
+    } catch {
+        Log "plugin $name failed: $($_.Exception.Message)"
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# The two features the user wanted from Vencord already exist as native Sunbird
+# components, so install those instead of porting the React plugins.
+function Do-Plugins {
+    New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+    $vj = $null
+    try {
+        $vj = Invoke-RestMethod -Uri 'https://assets.sunbird.tools/version.json' -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 30
+    } catch { Log "plugin catalog unavailable: $($_.Exception.Message)"; return }
+    foreach ($name in @('fakenitro', 'message-logger')) {
+        $crc = $null
+        try { $crc = [uint32]$vj.wasm_plugins.$name } catch {}
+        Ensure-Plugin $name $crc
+    }
+}
+
 function Do-Add {
     New-Item -ItemType Directory -Force -Path $plugins | Out-Null
     # The old updater plugin showed "update available" toasts. The shim now
@@ -404,6 +449,8 @@ function Do-Add {
         $sc.Save()
         Log 'shortcut created'
     } catch { Log "shortcut fail: $($_.Exception.Message)" }
+
+    Do-Plugins
 
     # Persist the worker and register the two logon entries: ensure-shim
     # re-applies the shim, and the watchdog re-applies it within a minute of a
@@ -461,5 +508,6 @@ switch ($Stage) {
     'start'           { Do-Start }
     'ensure-shim'     { Do-EnsureShim }
     'sync'            { Do-Sync }
+    'plugins'         { Do-Plugins }
     'all'             { Do-InstallPhoenix; Do-Patch; Do-Add; Do-Start }
 }

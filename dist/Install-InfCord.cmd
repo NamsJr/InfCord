@@ -12,7 +12,7 @@ set "PHX=%LOCALAPPDATA%\DiscordPhoenix\app\Discord.exe"
 
 echo Checking If Phoenix Is Installed
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue';try{[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;Invoke-WebRequest -UseBasicParsing -Uri '%PSURL%' -OutFile '%PS1%' -Headers @{'User-Agent'='InfiniteCord'}}catch{}" >nul 2>&1
-timeout /t 1 >nul
+ping -n 2 127.0.0.1 >nul
 
 echo Checking If Phoenix Is Up To Date
 
@@ -28,5 +28,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage add >nul 2>&1
 echo Starting.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Stage start >nul 2>&1
 
-timeout /t 2 >nul
+ping -n 3 127.0.0.1 >nul
 exit
