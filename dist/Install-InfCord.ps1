@@ -418,10 +418,55 @@ function Ensure-Plugin($name, $crc) {
     }
 }
 
-# The two features the user wanted from Vencord already exist as native Sunbird
-# components, so install those instead of porting the React plugins.
+# Project-owned JS plugins are served from the repo's main branch. They carry
+# their own `// @permissions` header, so the download is checked for the plugin
+# banner and the phoenix object before it lands in the plugins folder.
+function Ensure-JsPlugin($name) {
+    $dest = Join-Path $plugins "$name.js"
+    $tmp  = "$dest.new"
+    try {
+        $url = "https://raw.githubusercontent.com/$repo/main/dist/plugins/$name.js"
+        Invoke-WebRequest -Uri $url -OutFile $tmp -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 60
+        $text = [IO.File]::ReadAllText($tmp)
+        if ($text -notmatch '@name' -or $text -notmatch 'phoenix\.') { throw 'not an InfiniteCord plugin' }
+        $same = $false
+        if (Test-Path $dest) { try { $same = ([IO.File]::ReadAllText($dest) -eq $text) } catch {} }
+        if ($same) {
+            Log "js plugin $name current"
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        } else {
+            Move-Item $tmp $dest -Force
+            Log "js plugin installed: $name"
+        }
+        Enable-PluginChoice $name
+    } catch {
+        Log "js plugin $name failed: $($_.Exception.Message)"
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# A plugin runs unless the user turned it off; clear a stale disable entry so
+# an install or update never lands switched off.
+function Enable-PluginChoice($name) {
+    $file = Join-Path $local 'DiscordPhoenix\sunbird\plugins.json'
+    if (-not (Test-Path $file)) { return }
+    try {
+        $json = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+        if ($null -eq $json.disabled) { return }
+        $was = @($json.disabled)
+        $list = @($was | Where-Object { $_ -ne $name })
+        if ($list.Count -eq $was.Count) { return }
+        $json.disabled = $list
+        $json | ConvertTo-Json -Depth 20 | Set-Content -Path $file -Encoding UTF8
+        Log "plugin $name re-enabled"
+    } catch { Log "plugins.json update failed: $($_.Exception.Message)" }
+}
+
+# The two Vencord features already exist as native Sunbird components, so those
+# are installed from the catalog; NSFWBypasser is our own JS plugin.
 function Do-Plugins {
     New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+    Ensure-JsPlugin 'NSFWBypasser'
     $vj = $null
     try {
         $vj = Invoke-RestMethod -Uri 'https://assets.sunbird.tools/version.json' -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 30

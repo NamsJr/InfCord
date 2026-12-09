@@ -92,6 +92,7 @@ extern "system" {
     fn Process32NextW(snap: HANDLE, entry: *mut ProcessEntry32W) -> i32;
     fn QueryFullProcessImageNameW(process: HANDLE, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn TerminateProcess(process: HANDLE, code: u32) -> i32;
+    fn GetExitCodeProcess(process: HANDLE, code: *mut u32) -> i32;
 }
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -101,6 +102,8 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const PAGE_READWRITE: u32 = 0x04;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+const STILL_ACTIVE: u32 = 259;
 
 // A real Phoenix client is hundreds of MB; the shim is ~150 KB.
 const REAL_MIN_BYTES: u64 = 10 * 1024 * 1024;
@@ -378,25 +381,64 @@ fn build_cmdline(real: &Path, args: &[OsString]) -> Vec<u16> {
     buf
 }
 
-/// Start `real` (optionally suspended + injected) and return whether we injected.
-/// `abort_on_fail` kills the just-started process instead of resuming it, so
-/// the caller can roll the loader back and start once more.
-fn start_real(real: &Path, args: &[OsString], inject: bool, dll: &Path, abort_on_fail: bool) -> bool {
+/// Build a CREATE_UNICODE_ENVIRONMENT block: `KEY=VALUE\0` pairs and a final
+/// `\0`. `extra` overrides or adds to this process's own environment.
+fn build_env_block(extra: &[(OsString, OsString)]) -> Vec<u16> {
+    let mut map: std::collections::BTreeMap<OsString, OsString> =
+        std::env::vars_os().collect();
+    for (k, v) in extra {
+        map.insert(k.clone(), v.clone());
+    }
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let mut line = k.to_string_lossy().into_owned();
+        line.push('=');
+        line.push_str(&v.to_string_lossy());
+        out.extend(line.encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// Start `real` (optionally suspended + injected) and return the new pid plus
+/// whether the injection took. `extra_env` replaces those variables in the
+/// child's environment (`LIBDISCORD_DATA_DIR` picks a separate data root).
+fn start_real_with_env(
+    real: &Path,
+    args: &[OsString],
+    inject: bool,
+    dll: &Path,
+    abort_on_fail: bool,
+    extra_env: &[(OsString, OsString)],
+) -> Option<(u32, bool)> {
     let mut cmd = build_cmdline(real, args);
     let cwd = real.parent().map(|p| wide_os(p.as_os_str())).unwrap_or_else(|| wide("."));
     let app = wide_os(real.as_os_str());
     let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<StartupInfoW>() as u32;
     let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-    let flags = if inject { CREATE_SUSPENDED } else { 0 };
+    let mut flags = if inject { CREATE_SUSPENDED } else { 0 };
+    let env_block = if extra_env.is_empty() {
+        Vec::new()
+    } else {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+        build_env_block(extra_env)
+    };
+    let env_ptr: *mut c_void = if env_block.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        env_block.as_ptr() as *mut c_void
+    };
     let ok = unsafe {
         CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(),
-            0, flags, std::ptr::null_mut(), cwd.as_ptr(), &mut si, &mut pi)
+            0, flags, env_ptr, cwd.as_ptr(), &mut si, &mut pi)
     };
     if ok == 0 {
         log(&format!("CreateProcessW failed (err {}) for {}", unsafe { GetLastError() }, real.display()));
-        return false;
+        return None;
     }
+    let pid = pi.dwProcessId;
     let mut injected = false;
     if inject {
         injected = unsafe { inject_apc(pi.hProcess, pi.hThread, dll) };
@@ -410,7 +452,16 @@ fn start_real(real: &Path, args: &[OsString], inject: bool, dll: &Path, abort_on
         }
     }
     unsafe { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
-    injected
+    Some((pid, injected))
+}
+
+/// Start `real` (optionally suspended + injected) and return whether we injected.
+/// `abort_on_fail` kills the just-started process instead of resuming it, so
+/// the caller can roll the loader back and start once more.
+fn start_real(real: &Path, args: &[OsString], inject: bool, dll: &Path, abort_on_fail: bool) -> bool {
+    start_real_with_env(real, args, inject, dll, abort_on_fail, &[])
+        .map(|(_, injected)| injected)
+        .unwrap_or(false)
 }
 
 // ---- loader sync ----------------------------------------------------------
@@ -547,8 +598,158 @@ fn watch_tick() {
     }
 }
 
+// ---- extra windows --------------------------------------------------------
+
+/// `%LOCALAPPDATA%\DiscordPhoenix\sunbird\storage\MultiPhoenix.json`, the file
+/// the MultiPhoenix plugin writes its request into.
+fn multi_request_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    PathBuf::from(base)
+        .join("DiscordPhoenix").join("sunbird").join("storage").join("MultiPhoenix.json")
+}
+
+fn extras_path() -> PathBuf {
+    install_dir().join("extras.txt")
+}
+
+fn read_extras() -> Vec<u32> {
+    fs::read_to_string(extras_path())
+        .map(|text| text.lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+fn write_extras(pids: &[u32]) {
+    let text = pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n");
+    let _ = fs::write(extras_path(), text);
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+    unsafe { CloseHandle(h); }
+    ok != 0 && code == STILL_ACTIVE
+}
+
+fn kill_pid(pid: u32) {
+    let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if h.is_null() {
+        return;
+    }
+    unsafe { TerminateProcess(h, 0); WaitForSingleObject(h, 3000); CloseHandle(h); }
+}
+
+/// Read a `"key": "value"` string field from a JSON fragment.
+fn json_str(scope: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let at = scope.find(&pat)?;
+    let after = &scope[at + pat.len()..];
+    let colon = after.find(':')?;
+    let after = &after[colon + 1..];
+    let quote = after.find('"')?;
+    let rest = &after[quote + 1..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+/// Launch one more Phoenix window, suspended and injected like the main one.
+/// `mode == "other"` gives it `%LOCALAPPDATA%\InfCord\profile2` as its data
+/// root (`LIBDISCORD_DATA_DIR`), so it starts signed out and can hold another
+/// account without touching the main session.
+fn spawn_extra(mode: &str) -> Option<u32> {
+    let real = default_target().parent()?.join("Discord.real.exe");
+    let dll = payload_path();
+    if !real.exists() || !dll.exists() {
+        log(&format!("multi: missing {} or {}", real.display(), dll.display()));
+        return None;
+    }
+    let mut extra: Vec<(OsString, OsString)> = Vec::new();
+    if mode == "other" {
+        let dir = install_dir().join("accounts").join("alternate");
+        let _ = fs::create_dir_all(&dir);
+        extra.push((OsString::from("LIBDISCORD_DATA_DIR"), dir.into_os_string()));
+    }
+    let args = vec![OsString::from("--multi-instance")];
+    let (pid, injected) = start_real_with_env(&real, &args, true, &dll, false, &extra)?;
+    log(&format!("multi: spawned pid {} mode={} injected={}", pid, mode, injected));
+    Some(pid)
+}
+
+/// One second of multi-window bookkeeping: act on a new plugin request, drop
+/// dead PIDs, and close extras once the main window is gone.
+fn multi_tick(last_id: &mut Option<String>, missing_ticks: &mut u32, first_tick: &mut bool) {
+    if let Ok(text) = fs::read_to_string(multi_request_path()) {
+        if let Some(at) = text.find("\"request\"") {
+            let scope = &text[at..];
+            if let Some(id) = json_str(scope, "id") {
+                let known = last_id.clone();
+                if known.as_deref() != Some(id.as_str()) {
+                    // A request already on disk before the watchdog's first
+                    // tick is adopted, not replayed.
+                    if !*first_tick {
+                        let mode = json_str(scope, "mode").unwrap_or_else(|| "same".to_owned());
+                        if let Some(pid) = spawn_extra(&mode) {
+                            let mut extras = read_extras();
+                            extras.push(pid);
+                            write_extras(&extras);
+                        }
+                    }
+                    *last_id = Some(id.clone());
+                    let _ = fs::write(install_dir().join(".multi-last"), &id);
+                }
+            }
+        }
+    }
+    *first_tick = false;
+
+    let mut extras = read_extras();
+    let before = extras.len();
+    extras.retain(|pid| pid_alive(*pid));
+    if extras.len() != before {
+        write_extras(&extras);
+    }
+    if extras.is_empty() {
+        *missing_ticks = 0;
+        return;
+    }
+
+    let real = default_target().parent().map(|p| p.join("Discord.real.exe"));
+    let Some(real) = real else { return };
+    let running = pids_running_image(&real, &["Discord.real.exe"]);
+    let main_alive = running.iter().any(|pid| !extras.contains(pid));
+    if main_alive {
+        *missing_ticks = 0;
+        return;
+    }
+    // Grace period: a relaunch or update swaps the main process for a moment.
+    *missing_ticks += 1;
+    if *missing_ticks >= 6 {
+        for pid in &extras {
+            kill_pid(*pid);
+        }
+        log("multi: main window closed; closed extra windows");
+        write_extras(&[]);
+        *missing_ticks = 0;
+    }
+}
+
 fn run_watch() -> ! {
     log("watchdog started");
+    std::thread::spawn(|| {
+        let mut last_id = fs::read_to_string(install_dir().join(".multi-last"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut missing_ticks = 0u32;
+        let mut first_tick = true;
+        loop {
+            multi_tick(&mut last_id, &mut missing_ticks, &mut first_tick);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
     loop {
         watch_tick();
         std::thread::sleep(WATCH_INTERVAL);
