@@ -418,8 +418,8 @@ function Ensure-Plugin($name, $crc) {
     }
 }
 
-# The two features the user wanted from Vencord already exist as native Sunbird
-# components, so install those instead of porting the React plugins.
+# The two Vencord features already exist as native Sunbird components, so those
+# are installed from the catalog.
 function Do-Plugins {
     New-Item -ItemType Directory -Force -Path $plugins | Out-Null
     $vj = $null
