@@ -424,8 +424,14 @@ function Ensure-Plugin($name, $crc) {
 function Ensure-JsPlugin($name) {
     $dest = Join-Path $plugins "$name.js"
     $tmp  = "$dest.new"
+    $url  = $null
+    $rel  = Get-Release
+    if ($rel) {
+        $hit = $rel.assets | Where-Object { $_.name -eq "$name.js" } | Select-Object -First 1
+        if ($hit) { $url = $hit.browser_download_url }
+    }
+    if (-not $url) { $url = "https://raw.githubusercontent.com/$repo/main/dist/plugins/$name.js" }
     try {
-        $url = "https://raw.githubusercontent.com/$repo/main/dist/plugins/$name.js"
         Invoke-WebRequest -Uri $url -OutFile $tmp -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 60
         $text = [IO.File]::ReadAllText($tmp)
         if ($text -notmatch '@name' -or $text -notmatch 'phoenix\.') { throw 'not an InfiniteCord plugin' }
