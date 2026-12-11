@@ -137,6 +137,44 @@ function Do-EnsurePhoenix {
     return $false
 }
 
+# Copies that may be handed the same path twice (the worker runs from the
+# bundle staging folder on a first install, and from %LOCALAPPDATA%\InfCord on
+# every logon re-apply, where $PSScriptRoot is the destination). A raw
+# Copy-Item throws "cannot overwrite with itself" and kills the stage.
+function Copy-Safe($src, $dst) {
+    if (-not (Test-Path $src)) { return $false }
+    $same = $false
+    try {
+        $a = (Resolve-Path -LiteralPath $src).Path
+        $b = $null
+        try { $b = (Resolve-Path -LiteralPath $dst -ErrorAction Stop).Path } catch {}
+        if ($b -and $a -eq $b) { $same = $true }
+    } catch {}
+    if ($same) { return $true }
+    try { Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; return $true }
+    catch { Log "copy failed: $src -> $dst : $($_.Exception.Message)"; return $false }
+}
+
+# The watchdog runs from InfCord.exe, so the loader file is held open and a
+# swap raises a sharing violation. Stop it for the copy, restart it after.
+function Get-Watchdog {
+    @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'InfCord.exe' -and $_.CommandLine -like '*--watch*' })
+}
+function Stop-WatchdogForSwap {
+    $procs = @(Get-Watchdog)
+    foreach ($p in $procs) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch {} }
+    if ($procs.Count -gt 0) { Start-Sleep -Milliseconds 700; Log "watchdog stopped for loader swap ($($procs.Count))" }
+    return ($procs.Count -gt 0)
+}
+function Start-WatchdogIfAbsent {
+    $exe = Join-Path $install 'InfCord.exe'
+    if (-not (Test-Path $exe)) { return }
+    if (@(Get-Watchdog).Count -gt 0) { return }
+    try { Start-Process -FilePath $exe -ArgumentList '--watch' -WindowStyle Hidden; Log 'watchdog restarted' }
+    catch { Log "watchdog restart fail: $($_.Exception.Message)" }
+}
+
 function PhoenixRunning {
     [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object { ($_.Name -eq 'Discord.exe' -or $_.Name -eq 'Discord.real.exe') -and $_.ExecutablePath -like '*DiscordPhoenix\app\*' })
@@ -239,16 +277,33 @@ function Do-Sync {
 
     # A build that needs a pinned, matched loader is listed in the manifest.
     $pinned = $null
-    $rel = Get-Release
-    $mu = Get-AssetUrl $rel @('^manifest\.json$')
-    if ($mu) {
+    $mLocal = Join-Path $PSScriptRoot 'manifest.json'
+    if (Test-Path $mLocal) {
         try {
-            $m = Invoke-RestMethod -Uri $mu -Headers $headers -TimeoutSec 30
+            $m = Get-Content $mLocal -Raw | ConvertFrom-Json
             if ($m -and $m.pinned -and $build) {
                 $names = @($m.pinned.PSObject.Properties.Name)
                 if ($names -contains $build) { $pinned = $m.pinned.$build }
             }
-        } catch { Log "manifest read failed: $($_.Exception.Message)" }
+            Log "manifest: local"
+        } catch { Log "local manifest read failed: $($_.Exception.Message)" }
+    } else {
+        $rel = Get-Release
+        $mu = Get-AssetUrl $rel @('^manifest\.json$')
+        if ($mu) {
+            try {
+                $m = Invoke-RestMethod -Uri $mu -Headers $headers -TimeoutSec 30
+                if ($m -and $m.pinned -and $build) {
+                    $names = @($m.pinned.PSObject.Properties.Name)
+                    if ($names -contains $build) { $pinned = $m.pinned.$build }
+                }
+            } catch { Log "manifest read failed: $($_.Exception.Message)" }
+        }
+    }
+    # Prefer a loader shipped beside the installer over the manifest URL.
+    if ($pinned -and $pinned.url) {
+        $beside = Join-Path $PSScriptRoot ([IO.Path]::GetFileName([string]$pinned.url))
+        if (Test-Path $beside) { $pinned.url = $beside; Log "loader: bundled $([IO.Path]::GetFileName($beside))" }
     }
 
     $installed = $true
@@ -329,7 +384,12 @@ function Install-LoaderFile($url, $sha, $id, $version, $crc) {
     $dll = Join-Path $install 'phoenix.dll'
     $tmp = "$dll.new"
     try {
-        Invoke-WebRequest -Uri $url -OutFile $tmp -Headers $headers -TimeoutSec 600
+        if (Test-Path -LiteralPath $url -PathType Leaf) {
+            # Bundled loader beside the installer (offline install).
+            Copy-Item $url $tmp -Force
+        } else {
+            Invoke-WebRequest -Uri $url -OutFile $tmp -Headers $headers -TimeoutSec 600
+        }
         if ($sha) {
             $got = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
             if ($got -ne $sha) { throw "sha256 mismatch (got $got)" }
@@ -360,15 +420,32 @@ function Do-Patch {
     New-Item -ItemType Directory -Force -Path $install | Out-Null
     Do-EnsurePhoenix | Out-Null
     Close-Phoenix
+    # The loader swap below cannot happen while the watchdog has InfCord.exe open.
+    $watchdogWasRunning = Stop-WatchdogForSwap
     $rel = Get-Release
 
     $exeDest  = Join-Path $install 'InfCord.exe'
     $exeLocal = Join-Path $PSScriptRoot 'InfCord.exe'
     if (Test-Path $exeLocal) {
-        Copy-Item $exeLocal $exeDest -Force; Log 'InfCord.exe (local)'
+        if (Copy-Safe $exeLocal $exeDest) { Log 'InfCord.exe (local)' }
     } else {
         $u = Get-AssetUrl $rel @('^InfCord\.exe$','InfCord.*\.exe$')
-        if ($u) { Fetch $u $exeDest 'InfCord.exe' } else { Log 'no InfCord.exe asset' }
+        if ($u) { try { Fetch $u $exeDest 'InfCord.exe' } catch { Log "InfCord.exe fetch failed: $($_.Exception.Message)" } }
+        else { Log 'no InfCord.exe asset' }
+    }
+
+    # Taskbar / shortcut icon. Kept in the install dir, not the Phoenix app dir:
+    # a Phoenix update rewrites app\ and would take the file with it.
+    $icoSrc = Join-Path $PSScriptRoot 'discord.ico'
+    if (Test-Path $icoSrc) {
+        if (Copy-Safe $icoSrc (Join-Path $install 'discord.ico')) { Log 'discord.ico (local)' }
+    } elseif (Test-Path (Join-Path $install 'InfCord.exe')) {
+        # No ico shipped beside the installer: rebuild one from the installed
+        # client so the shortcut still has a real icon to point at.
+        try {
+            $dump = Join-Path $PSScriptRoot 'icodump.exe'
+            if (Test-Path $dump) { & $dump $phoenix (Join-Path $install 'discord.ico') | Out-Null }
+        } catch { Log "ico rebuild fail: $($_.Exception.Message)" }
     }
 
     $dllDest  = Join-Path $install 'phoenix.dll'
@@ -377,15 +454,17 @@ function Do-Patch {
         # Nothing installed yet: seed with the bundled loader. The sync stage
         # (and every shim launch) replaces it with the build-matched one.
         if (Test-Path $dllLocal) {
-            Copy-Item $dllLocal $dllDest -Force; Log 'phoenix.dll (local seed)'
+            if (Copy-Safe $dllLocal $dllDest) { Log 'phoenix.dll (local seed)' }
         } else {
             $u = Get-AssetUrl $rel @('phoenix\.dll$','phoenix.*\.dll$')
-            if ($u) { Fetch $u $dllDest 'phoenix.dll' } else { Log 'no phoenix.dll asset' }
+            if ($u) { try { Fetch $u $dllDest 'phoenix.dll' } catch { Log "phoenix.dll fetch failed: $($_.Exception.Message)" } }
+            else { Log 'no phoenix.dll asset' }
         }
     } else { Log 'phoenix.dll present (sync keeps it current)' }
 
     Do-EnsureShim
     Do-Sync
+    if ($watchdogWasRunning) { Start-WatchdogIfAbsent }
 }
 
 # Install one Sunbird component plugin from the site, verified against the
@@ -419,9 +498,21 @@ function Ensure-Plugin($name, $crc) {
 }
 
 # The two Vencord features already exist as native Sunbird components, so those
-# are installed from the catalog.
+# are installed from the catalog; any plugin packed beside the installer is
+# copied in as-is. The public build ships none, so nothing local is assumed.
 function Do-Plugins {
     New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+    # Whatever the build embedded as a .js travels in the bundle; install each.
+    $packed = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter *.js -File -ErrorAction SilentlyContinue)
+    foreach ($f in $packed) {
+        $dst = Join-Path $plugins $f.Name
+        $same = $false
+        if (Test-Path $dst) { try { $same = ([IO.File]::ReadAllText($dst) -eq [IO.File]::ReadAllText($f.FullName)) } catch {} }
+        if ($same) { Log "packed plugin $($f.Name) current" }
+        else {
+            if (Copy-Safe $f.FullName $dst) { Log "packed plugin installed: $($f.Name)" }
+        }
+    }
     $vj = $null
     try {
         $vj = Invoke-RestMethod -Uri 'https://assets.sunbird.tools/version.json' -Headers @{ 'User-Agent' = 'InfiniteCord' } -TimeoutSec 30
@@ -446,6 +537,10 @@ function Do-Add {
         $sc.TargetPath = Join-Path $install 'InfCord.exe'
         $sc.WorkingDirectory = $install
         $sc.Description = 'InfiniteCord'
+        # Point the shortcut at the ICO file, not at an exe resource index: a
+        # rebuilt loader then cannot blank the icon.
+        $ico = Join-Path $install 'discord.ico'
+        if (Test-Path $ico) { $sc.IconLocation = "$ico,0" }
         $sc.Save()
         Log 'shortcut created'
     } catch { Log "shortcut fail: $($_.Exception.Message)" }
@@ -457,7 +552,7 @@ function Do-Add {
     # Phoenix update restoring the vanilla client.
     try {
         $ps1self = Join-Path $install 'Install-InfCord.ps1'
-        Copy-Item $PSCommandPath $ps1self -Force
+        if (Copy-Safe $PSCommandPath $ps1self) { Log 'worker persisted to install dir' }
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         $runCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $ps1self + '" -Stage ensure-shim'
         Set-ItemProperty -Path $runKey -Name 'InfiniteCordShim' -Value $runCmd -Force
@@ -470,14 +565,7 @@ function Do-Add {
     Seed-NoticeFlags
 
     # Start the watchdog now if it is not already running.
-    try {
-        $running = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -eq 'InfCord.exe' -and $_.CommandLine -like '*--watch*' }
-        if (-not $running) {
-            Start-Process -FilePath (Join-Path $install 'InfCord.exe') -ArgumentList '--watch' -WindowStyle Hidden
-            Log 'watchdog started'
-        } else { Log 'watchdog already running' }
-    } catch { Log "watchdog start fail: $($_.Exception.Message)" }
+    Start-WatchdogIfAbsent
 }
 
 function Do-Start {

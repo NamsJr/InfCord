@@ -3,17 +3,18 @@
 //
 // Roles:
 //   1) Launcher (normal run): closes running *Phoenix* (matched by full image
-//      path, so a normal Discord install is never touched), starts Phoenix
-//      suspended, and injects the payload DLL via an APC on the suspended
-//      main thread.
+//      path, so a normal Discord install is never touched), re-applies the shim
+//      if a Phoenix update dropped the vanilla client back in, starts Phoenix
+//      suspended, and injects the payload DLL via an APC on the suspended main
+//      thread.
 //   2) Shim: when this exe is copied to ...\DiscordPhoenix\app\Discord.exe and
 //      the real binary sits beside it as Discord.real.exe, every launch of
 //      Phoenix goes through here. Before injecting it re-syncs the Sunbird
 //      loader for the installed Phoenix build (checksum-gated), then starts
 //      Discord.real.exe suspended, injects, and resumes.
 //   3) Watchdog (`--watch`, started at logon): every 45s it re-applies the
-//      shim if a Phoenix update restored the vanilla Discord.exe, so the next
-//      launch is patched again.
+//      shim if a Phoenix update restored the vanilla Discord.exe, and every
+//      second it stamps the Discord icon onto the Phoenix taskbar button.
 //
 //   InfCord                       -> close running Phoenix, launch+inject
 //   InfCord [target] [dll]        -> explicit paths
@@ -41,11 +42,20 @@ struct StartupInfoW {
     lpReserved: *mut u16,
     lpDesktop: *mut u16,
     lpTitle: *mut u16,
-    dwX: u32, dwY: u32, dwXSize: u32, dwYSize: u32,
-    dwXCountChars: u32, dwYCountChars: u32, dwFillAttribute: u32, dwFlags: u32,
-    wShowWindow: u16, cbReserved2: u16,
+    dwX: u32,
+    dwY: u32,
+    dwXSize: u32,
+    dwYSize: u32,
+    dwXCountChars: u32,
+    dwYCountChars: u32,
+    dwFillAttribute: u32,
+    dwFlags: u32,
+    wShowWindow: u16,
+    cbReserved2: u16,
     lpReserved2: *mut u8,
-    hStdInput: HANDLE, hStdOutput: HANDLE, hStdError: HANDLE,
+    hStdInput: HANDLE,
+    hStdOutput: HANDLE,
+    hStdError: HANDLE,
 }
 
 #[repr(C)]
@@ -72,15 +82,43 @@ struct ProcessEntry32W {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *mut c_void, ta: *mut c_void,
-        inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16,
-        si: *mut StartupInfoW, pi: *mut ProcessInformation) -> i32;
+    fn CreateProcessW(
+        app: *const u16,
+        cmd: *mut u16,
+        pa: *mut c_void,
+        ta: *mut c_void,
+        inherit: i32,
+        flags: u32,
+        env: *mut c_void,
+        cwd: *const u16,
+        si: *mut StartupInfoW,
+        pi: *mut ProcessInformation,
+    ) -> i32;
     fn ResumeThread(h: HANDLE) -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
-    fn VirtualAllocEx(h: HANDLE, addr: *mut c_void, size: usize, ty: u32, protect: u32) -> *mut c_void;
-    fn WriteProcessMemory(h: HANDLE, addr: *mut c_void, buf: *const c_void, size: usize, written: *mut usize) -> i32;
-    fn CreateRemoteThread(h: HANDLE, sa: *mut c_void, stack: usize,
-        start: extern "system" fn(*mut c_void) -> u32, param: *mut c_void, flags: u32, id: *mut u32) -> HANDLE;
+    fn VirtualAllocEx(
+        h: HANDLE,
+        addr: *mut c_void,
+        size: usize,
+        ty: u32,
+        protect: u32,
+    ) -> *mut c_void;
+    fn WriteProcessMemory(
+        h: HANDLE,
+        addr: *mut c_void,
+        buf: *const c_void,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn CreateRemoteThread(
+        h: HANDLE,
+        sa: *mut c_void,
+        stack: usize,
+        start: extern "system" fn(*mut c_void) -> u32,
+        param: *mut c_void,
+        flags: u32,
+        id: *mut u32,
+    ) -> HANDLE;
     fn QueueUserAPC(pfn: *mut c_void, thread: HANDLE, data: usize) -> u32;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     fn CloseHandle(h: HANDLE) -> i32;
@@ -90,10 +128,43 @@ extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
     fn Process32FirstW(snap: HANDLE, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snap: HANDLE, entry: *mut ProcessEntry32W) -> i32;
-    fn QueryFullProcessImageNameW(process: HANDLE, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        process: HANDLE,
+        flags: u32,
+        name: *mut u16,
+        size: *mut u32,
+    ) -> i32;
     fn TerminateProcess(process: HANDLE, code: u32) -> i32;
     fn GetExitCodeProcess(process: HANDLE, code: *mut u32) -> i32;
 }
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(cb: extern "system" fn(HANDLE, isize) -> i32, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: HANDLE, pid: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: HANDLE) -> i32;
+    fn GetClassNameW(hwnd: HANDLE, buf: *mut u16, len: i32) -> i32;
+    fn SendMessageW(hwnd: HANDLE, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn LoadImageW(inst: HANDLE, name: *const u16, ty: u32, cx: i32, cy: i32, flags: u32) -> HANDLE;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ExtractIconExW(
+        file: *const u16,
+        index: i32,
+        big: *mut HANDLE,
+        small: *mut HANDLE,
+        count: u32,
+    ) -> u32;
+}
+
+// Window messages / flags used by the taskbar-icon stamp.
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const IMAGE_ICON: u32 = 1;
+const LR_LOADFROMFILE: u32 = 0x0010;
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -105,7 +176,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const STILL_ACTIVE: u32 = 259;
 
-// A real Phoenix client is hundreds of MB; the shim is ~150 KB.
+// A real Phoenix client is hundreds of MB; the shim is ~300 KB.
 const REAL_MIN_BYTES: u64 = 10 * 1024 * 1024;
 // Re-check the loader at most this often unless the client binary changed.
 const SYNC_MAX_AGE_SECS: u64 = 6 * 60 * 60;
@@ -116,6 +187,7 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(45);
 fn wide_os(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
+
 fn wide(s: &str) -> Vec<u16> {
     wide_os(OsStr::new(s))
 }
@@ -125,12 +197,11 @@ fn install_dir() -> PathBuf {
     PathBuf::from(base).join("InfCord")
 }
 
-/// Append one line to %LOCALAPPDATA%\InfCord\infcord.log, trimming the file so
-/// a long-lived watchdog cannot grow it without bound.
+/// Append one line to %LOCALAPPDATA%\InfCord\shim.log, trimming the file so a
+/// long-lived watchdog cannot grow it without bound.
 fn log(msg: &str) {
     let dir = install_dir();
     let _ = fs::create_dir_all(&dir);
-    // Keep the shim's log separate from the payload's own infcord.log.
     let path = dir.join("shim.log");
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
         let _ = fs::remove_file(&path);
@@ -141,7 +212,10 @@ fn log(msg: &str) {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Payload: prefers the persistent copy the installer drops in
@@ -151,18 +225,26 @@ fn payload_path() -> PathBuf {
     if p.exists() {
         return p;
     }
-    std::env::current_exe().ok()
+    std::env::current_exe()
+        .ok()
         .and_then(|e| e.parent().map(|d| d.join("phoenix.dll")))
         .unwrap_or_else(|| PathBuf::from("phoenix.dll"))
 }
 
 fn default_target() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    PathBuf::from(base).join("DiscordPhoenix").join("app").join("Discord.exe")
+    PathBuf::from(base)
+        .join("DiscordPhoenix")
+        .join("app")
+        .join("Discord.exe")
 }
 
 fn exe_name_of(entry: &ProcessEntry32W) -> String {
-    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+    let len = entry
+        .szExeFile
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(entry.szExeFile.len());
     String::from_utf16_lossy(&entry.szExeFile[..len])
 }
 
@@ -174,7 +256,9 @@ fn image_path(pid: u32) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut size = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) };
-    unsafe { CloseHandle(h); }
+    unsafe {
+        CloseHandle(h);
+    }
     if ok == 0 {
         return None;
     }
@@ -205,7 +289,9 @@ fn pids_running_image(image: &Path, names: &[&str]) -> Vec<u32> {
         }
         more = unsafe { Process32NextW(snap, &mut entry) } != 0;
     }
-    unsafe { CloseHandle(snap); }
+    unsafe {
+        CloseHandle(snap);
+    }
     out
 }
 
@@ -213,33 +299,49 @@ fn pids_running_image(image: &Path, names: &[&str]) -> Vec<u32> {
 /// A normal Discord install is under a different folder, so it is untouched,
 /// and the helper exes (DiscordHookHelper*) are not matched.
 fn close_running_phoenix(target: &Path) {
-    let app_dir = match target.parent() {
-        Some(p) => p.to_path_buf(),
-        None => return,
-    };
-    for pid in pids_running_image(&target, &["Discord.exe", "Discord.real.exe"]) {
+    for pid in pids_running_image(target, &["Discord.exe", "Discord.real.exe"]) {
         let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
         if !h.is_null() {
             log(&format!("closing running Phoenix pid {}", pid));
-            unsafe { TerminateProcess(h, 0); }
-            unsafe { WaitForSingleObject(h, 5000); CloseHandle(h); }
+            unsafe {
+                TerminateProcess(h, 0);
+            }
+            unsafe {
+                WaitForSingleObject(h, 5000);
+                CloseHandle(h);
+            }
         }
     }
-    let _ = app_dir;
 }
 
 /// Allocate + write the DLL path in the target. Returns the remote pointer.
 unsafe fn push_path(hproc: HANDLE, dll: &Path) -> Option<*mut c_void> {
     let dll_w = wide_os(dll.as_os_str());
     let bytes = dll_w.len() * 2;
-    let remote = VirtualAllocEx(hproc, std::ptr::null_mut(), bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+    let remote = VirtualAllocEx(
+        hproc,
+        std::ptr::null_mut(),
+        bytes,
+        MEM_COMMIT_RESERVE,
+        PAGE_READWRITE,
+    );
     if remote.is_null() {
         log(&format!("VirtualAllocEx failed (err {})", GetLastError()));
         return None;
     }
     let mut written = 0usize;
-    if WriteProcessMemory(hproc, remote, dll_w.as_ptr() as *const c_void, bytes, &mut written) == 0 {
-        log(&format!("WriteProcessMemory failed (err {})", GetLastError()));
+    if WriteProcessMemory(
+        hproc,
+        remote,
+        dll_w.as_ptr() as *const c_void,
+        bytes,
+        &mut written,
+    ) == 0
+    {
+        log(&format!(
+            "WriteProcessMemory failed (err {})",
+            GetLastError()
+        ));
         return None;
     }
     Some(remote)
@@ -249,7 +351,9 @@ unsafe fn push_path(hproc: HANDLE, dll: &Path) -> Option<*mut c_void> {
 /// resuming it. This is the sequence the loader's DllMain expects: it queues
 /// its own hook APC and that runs before Phoenix's entry point.
 unsafe fn inject_apc(hproc: HANDLE, hthread: HANDLE, dll: &Path) -> bool {
-    let Some(remote) = push_path(hproc, dll) else { return false; };
+    let Some(remote) = push_path(hproc, dll) else {
+        return false;
+    };
     let k32 = GetModuleHandleW(wide("kernel32.dll").as_ptr());
     let load = GetProcAddress(k32, b"LoadLibraryW\0".as_ptr());
     if load.is_null() {
@@ -266,7 +370,9 @@ unsafe fn inject_apc(hproc: HANDLE, hthread: HANDLE, dll: &Path) -> bool {
 
 /// Inject into an already-running process via CreateRemoteThread.
 unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
-    let Some(remote) = push_path(hproc, dll) else { return false; };
+    let Some(remote) = push_path(hproc, dll) else {
+        return false;
+    };
     let k32 = GetModuleHandleW(wide("kernel32.dll").as_ptr());
     let load_lib = GetProcAddress(k32, b"LoadLibraryW\0".as_ptr());
     if load_lib.is_null() {
@@ -274,9 +380,20 @@ unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
         return false;
     }
     let start: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(load_lib);
-    let thread = CreateRemoteThread(hproc, std::ptr::null_mut(), 0, start, remote, 0, std::ptr::null_mut());
+    let thread = CreateRemoteThread(
+        hproc,
+        std::ptr::null_mut(),
+        0,
+        start,
+        remote,
+        0,
+        std::ptr::null_mut(),
+    );
     if thread.is_null() {
-        log(&format!("CreateRemoteThread failed (err {})", GetLastError()));
+        log(&format!(
+            "CreateRemoteThread failed (err {})",
+            GetLastError()
+        ));
         return false;
     }
     WaitForSingleObject(thread, 0xFFFF_FFFF);
@@ -288,13 +405,19 @@ unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
 
 /// True when this exe sits at ...\DiscordPhoenix\app\Discord.exe.
 fn is_phoenix_app_exe(cur: &Path) -> bool {
-    let name_ok = cur.file_name()
+    let name_ok = cur
+        .file_name()
         .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Discord.exe"))
         .unwrap_or(false);
-    let app_ok = cur.parent().and_then(|p| p.file_name())
+    let app_ok = cur
+        .parent()
+        .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().eq_ignore_ascii_case("app"))
         .unwrap_or(false);
-    let phx_ok = cur.parent().and_then(|p| p.parent()).and_then(|p| p.file_name())
+    let phx_ok = cur
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().eq_ignore_ascii_case("DiscordPhoenix"))
         .unwrap_or(false);
     name_ok && app_ok && phx_ok
@@ -308,6 +431,224 @@ fn is_shim_target(target: &Path) -> bool {
                 && dir.join("Discord.real.exe").exists()
         }
         _ => false,
+    }
+}
+
+/// Put the shim back at app\Discord.exe when a Phoenix update dropped the
+/// vanilla client there, so the next launch is patched again. Returns true when
+/// the shim ends up in place.
+///
+/// `rename` is preferred over copy+delete: same volume, atomic, no 500 MB pass.
+fn ensure_shim(target: &Path) -> bool {
+    let dir = match target.parent() {
+        Some(d) => d,
+        None => return false,
+    };
+    let real = dir.join("Discord.real.exe");
+    let shim = install_dir().join("InfCord.exe");
+    let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+    if len < REAL_MIN_BYTES {
+        return is_shim_target(target);
+    }
+    if !pids_running_image(target, &["Discord.exe"]).is_empty() {
+        log("ensure-shim: vanilla client is running; leaving it alone");
+        return false;
+    }
+    if !shim.exists() {
+        log("ensure-shim: no shim binary to apply");
+        return false;
+    }
+    log("ensure-shim: vanilla client at app\\Discord.exe, re-applying shim");
+    if !real.exists() {
+        if let Err(e) = fs::rename(target, &real) {
+            log(&format!(
+                "ensure-shim: rename failed ({e}); copying instead"
+            ));
+            if let Err(e2) = fs::copy(target, &real) {
+                log(&format!("ensure-shim: copy failed: {e2}"));
+                return false;
+            }
+            let _ = fs::remove_file(target);
+        }
+    }
+    match fs::copy(&shim, target) {
+        Ok(_) => {
+            // Whatever build is installed now needs a matching loader again.
+            let _ = fs::remove_file(install_dir().join(".sync-state"));
+            log("ensure-shim: shim applied");
+            true
+        }
+        Err(e) => {
+            log(&format!("ensure-shim: shim copy failed: {e}"));
+            false
+        }
+    }
+}
+
+// ---- taskbar icon ----------------------------------------------------------
+
+/// Where the multi-size ICO lives. `%LOCALAPPDATA%\InfCord` survives a Phoenix
+/// update; the app folder does not.
+fn icon_path() -> Option<PathBuf> {
+    let installed = install_dir().join("discord.ico");
+    if installed.exists() {
+        return Some(installed);
+    }
+    let beside_app = default_target().parent()?.join("discord.ico");
+    if beside_app.exists() {
+        return Some(beside_app);
+    }
+    None
+}
+
+struct IconState {
+    big: usize,
+    small: usize,
+    /// HWNDs already stamped. Windows does not hand our HICON back through
+    /// WM_GETICON (cross-process icons are marshalled into the target), so the
+    /// window list is the only reliable "done" marker.
+    done: Vec<usize>,
+}
+
+#[repr(C)]
+struct FindWindow {
+    pid: u32,
+    hwnd: usize,
+}
+
+/// Electron/Chromium class check: Phoenix's main window is `Zed::Window`,
+/// vanilla Discord is `Chrome_WidgetWin_1`. Matching on the class keeps the
+/// stamp off a normal Discord install even when one is running.
+extern "system" fn enum_window_cb(hwnd: HANDLE, lparam: isize) -> i32 {
+    let ctx = unsafe { &mut *(lparam as *mut FindWindow) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != ctx.pid {
+        return 1;
+    }
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
+    }
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), 128) };
+    if n <= 0 {
+        return 1;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]);
+    if !class.starts_with("Zed::") {
+        return 1;
+    }
+    ctx.hwnd = hwnd as usize;
+    0
+}
+
+/// The Phoenix `app` folder, owned by a local so callers can borrow it.
+fn icon_target_dir() -> Option<PathBuf> {
+    let target = default_target();
+    target.parent().map(|p| p.to_path_buf())
+}
+
+fn find_main_window(pid: u32) -> Option<HANDLE> {
+    let mut ctx = FindWindow { pid, hwnd: 0 };
+    unsafe {
+        EnumWindows(enum_window_cb, &mut ctx as *mut FindWindow as isize);
+    }
+    if ctx.hwnd == 0 {
+        None
+    } else {
+        Some(ctx.hwnd as HANDLE)
+    }
+}
+
+/// Keep the Discord mark on the Phoenix taskbar button.
+///
+/// The client's window normally resolves its icon from its own resources, but a
+/// window created through the shim can come up without one ??? Windows then paints
+/// the generic page glyph and keeps that result for the life of the window.
+/// `WM_SETICON` puts our ICO on the HWND instead. The handle belongs to this
+/// process, so the stamp has to come from a process that lives as long as the
+/// client: the watchdog.
+fn icon_tick(state: &mut IconState) {
+    if state.big == 0 {
+        if let Some(ref p) = icon_path() {
+            let w = wide_os(p.as_os_str());
+            let big = unsafe {
+                LoadImageW(
+                    std::ptr::null_mut(),
+                    w.as_ptr(),
+                    IMAGE_ICON,
+                    32,
+                    32,
+                    LR_LOADFROMFILE,
+                )
+            };
+            let small = unsafe {
+                LoadImageW(
+                    std::ptr::null_mut(),
+                    w.as_ptr(),
+                    IMAGE_ICON,
+                    16,
+                    16,
+                    LR_LOADFROMFILE,
+                )
+            };
+            if !big.is_null() {
+                state.big = big as usize;
+                // A missing 16px entry still leaves the big icon usable.
+                state.small = small as usize;
+                log(&format!("icon: loaded {}", p.display()));
+            } else {
+                log(&format!("icon: could not load {}", p.display()));
+            }
+        }
+    }
+    if state.big == 0 {
+        // No ICO on disk: take the pair straight out of the client's resources.
+        let Some(dir) = icon_target_dir() else { return };
+        let real = dir.join("Discord.real.exe");
+        if !real.exists() {
+            return;
+        }
+        let w = wide_os(real.as_os_str());
+        let mut big: HANDLE = std::ptr::null_mut();
+        let mut small: HANDLE = std::ptr::null_mut();
+        let got = unsafe { ExtractIconExW(w.as_ptr(), 0, &mut big, &mut small, 1) };
+        if got > 0 && !big.is_null() {
+            state.big = big as usize;
+            state.small = small as usize;
+            log("icon: extracted from Discord.real.exe");
+        } else {
+            return;
+        }
+    }
+    let dir = match default_target().parent() {
+        Some(d) => d.to_path_buf(),
+        None => return,
+    };
+    let real = dir.join("Discord.real.exe");
+    if !real.exists() {
+        return;
+    }
+    for pid in pids_running_image(&real, &["Discord.real.exe"]) {
+        let Some(hwnd) = find_main_window(pid) else {
+            continue;
+        };
+        let key = hwnd as usize;
+        if state.done.contains(&key) {
+            continue;
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, state.big as isize);
+        }
+        if state.small != 0 {
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, state.small as isize);
+            }
+        }
+        state.done.push(key);
+        log(&format!("icon: stamped taskbar button of pid {pid}"));
     }
 }
 
@@ -384,8 +725,7 @@ fn build_cmdline(real: &Path, args: &[OsString]) -> Vec<u16> {
 /// Build a CREATE_UNICODE_ENVIRONMENT block: `KEY=VALUE\0` pairs and a final
 /// `\0`. `extra` overrides or adds to this process's own environment.
 fn build_env_block(extra: &[(OsString, OsString)]) -> Vec<u16> {
-    let mut map: std::collections::BTreeMap<OsString, OsString> =
-        std::env::vars_os().collect();
+    let mut map: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (k, v) in extra {
         map.insert(k.clone(), v.clone());
     }
@@ -413,7 +753,10 @@ fn start_real_with_env(
     extra_env: &[(OsString, OsString)],
 ) -> Option<(u32, bool)> {
     let mut cmd = build_cmdline(real, args);
-    let cwd = real.parent().map(|p| wide_os(p.as_os_str())).unwrap_or_else(|| wide("."));
+    let cwd = real
+        .parent()
+        .map(|p| wide_os(p.as_os_str()))
+        .unwrap_or_else(|| wide("."));
     let app = wide_os(real.as_os_str());
     let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<StartupInfoW>() as u32;
@@ -431,11 +774,25 @@ fn start_real_with_env(
         env_block.as_ptr() as *mut c_void
     };
     let ok = unsafe {
-        CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(),
-            0, flags, env_ptr, cwd.as_ptr(), &mut si, &mut pi)
+        CreateProcessW(
+            app.as_ptr(),
+            cmd.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            flags,
+            env_ptr,
+            cwd.as_ptr(),
+            &mut si,
+            &mut pi,
+        )
     };
     if ok == 0 {
-        log(&format!("CreateProcessW failed (err {}) for {}", unsafe { GetLastError() }, real.display()));
+        log(&format!(
+            "CreateProcessW failed (err {}) for {}",
+            unsafe { GetLastError() },
+            real.display()
+        ));
         return None;
     }
     let pid = pi.dwProcessId;
@@ -444,31 +801,51 @@ fn start_real_with_env(
         injected = unsafe { inject_apc(pi.hProcess, pi.hThread, dll) };
         if !injected {
             if abort_on_fail {
-                unsafe { TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 5000); }
+                unsafe {
+                    TerminateProcess(pi.hProcess, 0);
+                    WaitForSingleObject(pi.hProcess, 5000);
+                }
             } else {
-                // thread is still suspended; let Phoenix run unpatched rather than hang
-                unsafe { ResumeThread(pi.hThread); }
+                // The thread is still suspended; let Phoenix run unpatched
+                // rather than hang.
+                unsafe {
+                    ResumeThread(pi.hThread);
+                }
             }
         }
     }
-    unsafe { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
     Some((pid, injected))
 }
 
 /// Start `real` (optionally suspended + injected) and return whether we injected.
-/// `abort_on_fail` kills the just-started process instead of resuming it, so
-/// the caller can roll the loader back and start once more.
-fn start_real(real: &Path, args: &[OsString], inject: bool, dll: &Path, abort_on_fail: bool) -> bool {
+/// `abort_on_fail` kills the just-started process instead of resuming it, so the
+/// caller can roll the loader back and start once more.
+fn start_real(
+    real: &Path,
+    args: &[OsString],
+    inject: bool,
+    dll: &Path,
+    abort_on_fail: bool,
+) -> bool {
     start_real_with_env(real, args, inject, dll, abort_on_fail, &[])
         .map(|(_, injected)| injected)
         .unwrap_or(false)
 }
 
-// ---- loader sync ----------------------------------------------------------
+// ---- loader sync -----------------------------------------------------------
 
 fn stat_key(real: &Path) -> Option<(u64, u64)> {
     let m = fs::metadata(real).ok()?;
-    let mtime = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
     Some((m.len(), mtime))
 }
 
@@ -493,8 +870,12 @@ fn read_sync_state(path: &Path) -> Option<(u64, u64, u64)> {
 /// True when the loader should be re-checked: never synced, client binary
 /// changed (an update), or the last check is old.
 fn sync_needed(state: &Path, real: &Path) -> bool {
-    let Some((ts, size, mtime)) = read_sync_state(state) else { return true };
-    let Some((now_size, now_mtime)) = stat_key(real) else { return false };
+    let Some((ts, size, mtime)) = read_sync_state(state) else {
+        return true;
+    };
+    let Some((now_size, now_mtime)) = stat_key(real) else {
+        return false;
+    };
     if size != now_size || mtime != now_mtime {
         return true;
     }
@@ -511,13 +892,20 @@ fn run_sync(wait: bool) {
         return;
     }
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-        .arg(&script)
-        .args(["-Stage", "sync"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+    ])
+    .arg(&script)
+    .args(["-Stage", "sync"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -549,7 +937,48 @@ fn run_sync(wait: bool) {
     }
 }
 
-// ---- watchdog -------------------------------------------------------------
+// ---- watchdog --------------------------------------------------------------
+
+/// The watchdog writes this once a second while it lives. The shim and the
+/// launcher use it to tell "a watchdog exists" from "the Run key silently
+/// failed", without needing command lines.
+fn watchdog_heartbeat_path() -> PathBuf {
+    install_dir().join(".watch-heartbeat")
+}
+
+fn watchdog_alive() -> bool {
+    let fresh = fs::metadata(watchdog_heartbeat_path())
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| now_secs().saturating_sub(d.as_secs()) < 15)
+        .unwrap_or(false);
+    fresh
+}
+
+/// Start the watchdog if nobody else has. The taskbar-icon stamp lives in that
+/// process, so a launch without one leaves the button as the shell drew it.
+fn ensure_watchdog() {
+    if watchdog_alive() {
+        return;
+    }
+    let exe = install_dir().join("InfCord.exe");
+    if !exe.exists() {
+        log("watchdog: no InfCord.exe in the install dir");
+        return;
+    }
+    match Command::new(&exe)
+        .arg("--watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(_) => log("watchdog: started by the launcher"),
+        Err(e) => log(&format!("watchdog: spawn failed: {e}")),
+    }
+}
 
 /// Re-apply the shim if the vanilla client is back at app\Discord.exe (an
 /// update), and keep the shim binary current. Never touches a running client.
@@ -586,6 +1015,8 @@ fn watch_tick() {
     }
 
     let shim_len = fs::metadata(&shim).map(|m| m.len()).unwrap_or(0);
+    // Size is enough: the shim is ~300 KB, the vanilla client is hundreds of
+    // MB, so a rebuild never looks like an already-applied shim.
     if discord_len >= REAL_MIN_BYTES || discord_len != shim_len {
         match fs::copy(&shim, &discord) {
             Ok(_) => {
@@ -598,14 +1029,17 @@ fn watch_tick() {
     }
 }
 
-// ---- extra windows --------------------------------------------------------
+// ---- extra windows ---------------------------------------------------------
 
 /// `%LOCALAPPDATA%\DiscordPhoenix\sunbird\storage\MultiPhoenix.json`, the file
 /// the MultiPhoenix plugin writes its request into.
 fn multi_request_path() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
     PathBuf::from(base)
-        .join("DiscordPhoenix").join("sunbird").join("storage").join("MultiPhoenix.json")
+        .join("DiscordPhoenix")
+        .join("sunbird")
+        .join("storage")
+        .join("MultiPhoenix.json")
 }
 
 fn extras_path() -> PathBuf {
@@ -619,7 +1053,11 @@ fn read_extras() -> Vec<u32> {
 }
 
 fn write_extras(pids: &[u32]) {
-    let text = pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n");
+    let text = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     let _ = fs::write(extras_path(), text);
 }
 
@@ -630,7 +1068,9 @@ fn pid_alive(pid: u32) -> bool {
     }
     let mut code = 0u32;
     let ok = unsafe { GetExitCodeProcess(h, &mut code) };
-    unsafe { CloseHandle(h); }
+    unsafe {
+        CloseHandle(h);
+    }
     ok != 0 && code == STILL_ACTIVE
 }
 
@@ -639,7 +1079,11 @@ fn kill_pid(pid: u32) {
     if h.is_null() {
         return;
     }
-    unsafe { TerminateProcess(h, 0); WaitForSingleObject(h, 3000); CloseHandle(h); }
+    unsafe {
+        TerminateProcess(h, 0);
+        WaitForSingleObject(h, 3000);
+        CloseHandle(h);
+    }
 }
 
 /// Read a `"key": "value"` string field from a JSON fragment.
@@ -656,14 +1100,18 @@ fn json_str(scope: &str, key: &str) -> Option<String> {
 }
 
 /// Launch one more Phoenix window, suspended and injected like the main one.
-/// `mode == "other"` gives it `%LOCALAPPDATA%\InfCord\profile2` as its data
-/// root (`LIBDISCORD_DATA_DIR`), so it starts signed out and can hold another
-/// account without touching the main session.
+/// `mode == "other"` gives it `%LOCALAPPDATA%\InfCord\accounts\alternate` as its
+/// data root (`LIBDISCORD_DATA_DIR`), so it starts signed out and can hold
+/// another account without touching the main session.
 fn spawn_extra(mode: &str) -> Option<u32> {
     let real = default_target().parent()?.join("Discord.real.exe");
     let dll = payload_path();
     if !real.exists() || !dll.exists() {
-        log(&format!("multi: missing {} or {}", real.display(), dll.display()));
+        log(&format!(
+            "multi: missing {} or {}",
+            real.display(),
+            dll.display()
+        ));
         return None;
     }
     let mut extra: Vec<(OsString, OsString)> = Vec::new();
@@ -674,7 +1122,10 @@ fn spawn_extra(mode: &str) -> Option<u32> {
     }
     let args = vec![OsString::from("--multi-instance")];
     let (pid, injected) = start_real_with_env(&real, &args, true, &dll, false, &extra)?;
-    log(&format!("multi: spawned pid {} mode={} injected={}", pid, mode, injected));
+    log(&format!(
+        "multi: spawned pid {} mode={} injected={}",
+        pid, mode, injected
+    ));
     Some(pid)
 }
 
@@ -715,8 +1166,9 @@ fn multi_tick(last_id: &mut Option<String>, missing_ticks: &mut u32, first_tick:
         *missing_ticks = 0;
         return;
     }
-
-    let real = default_target().parent().map(|p| p.join("Discord.real.exe"));
+    let real = default_target()
+        .parent()
+        .map(|p| p.join("Discord.real.exe"));
     let Some(real) = real else { return };
     let running = pids_running_image(&real, &["Discord.real.exe"]);
     let main_alive = running.iter().any(|pid| !extras.contains(pid));
@@ -747,6 +1199,16 @@ fn run_watch() -> ! {
         let mut first_tick = true;
         loop {
             multi_tick(&mut last_id, &mut missing_ticks, &mut first_tick);
+            let _ = fs::write(watchdog_heartbeat_path(), now_secs().to_string());
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    // Taskbar icon: fast cadence, because the button is painted blank the
+    // moment the window appears and Windows keeps that result per window.
+    std::thread::spawn(|| {
+        let mut state = IconState { big: 0, small: 0, done: Vec::new() };
+        loop {
+            icon_tick(&mut state);
             std::thread::sleep(Duration::from_secs(1));
         }
     });
@@ -769,7 +1231,12 @@ fn run_shim(cur: &Path, real: &Path) -> ! {
     let dll = payload_path();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let inject = should_inject(&args) && dll.exists();
-    log(&format!("shim: {} -> {} (inject={})", cur.display(), real.display(), inject));
+    log(&format!(
+        "shim: {} -> {} (inject={})",
+        cur.display(),
+        real.display(),
+        inject
+    ));
     if !dll.exists() {
         log(&format!("shim: payload missing at {}", dll.display()));
     }
@@ -785,8 +1252,15 @@ fn run_shim(cur: &Path, real: &Path) -> ! {
         }
     }
     if inject {
-        log(if injected { "shim: injected, Phoenix resumed" } else { "shim: injection failed; launched unpatched" });
+        log(if injected {
+            "shim: injected, Phoenix resumed"
+        } else {
+            "shim: injection failed; launched unpatched"
+        });
     }
+    // The icon stamp and the re-shim loop live in the watchdog; make sure one
+    // is running even if the logon entry never fired on this machine.
+    ensure_watchdog();
     std::process::exit(0);
 }
 
@@ -795,18 +1269,23 @@ fn run_launcher() -> ! {
 
     if args.peek().is_some_and(|a| a == OsStr::new("--pid")) {
         args.next();
-        let pid: u32 = args.next()
+        let pid: u32 = args
+            .next()
             .and_then(|s| s.to_str().and_then(|x| x.parse().ok()))
             .unwrap_or_else(|| std::process::exit(2));
         let dll = args.next().map(PathBuf::from).unwrap_or_else(payload_path);
         log(&format!("inject into pid {} with {}", pid, dll.display()));
         let h = unsafe { OpenProcess(0x001F_FFFF, 0, pid) };
         if h.is_null() {
-            log(&format!("OpenProcess failed (err {})", unsafe { GetLastError() }));
+            log(&format!("OpenProcess failed (err {})", unsafe {
+                GetLastError()
+            }));
             std::process::exit(3);
         }
         let ok = unsafe { inject_remote(h, &dll) };
-        unsafe { CloseHandle(h); }
+        unsafe {
+            CloseHandle(h);
+        }
         std::process::exit(if ok { 0 } else { 4 });
     }
 
@@ -816,16 +1295,39 @@ fn run_launcher() -> ! {
         no_kill = true;
     }
 
-    let target = args.next().map(PathBuf::from).unwrap_or_else(default_target);
+    let target = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_target);
+
+    // A Phoenix update swaps the vanilla client back in at app\Discord.exe.
+    // Close whatever runs there first, re-shim, and only then launch, so the
+    // permanent patch survives the update even when the watchdog has not
+    // reached it yet.
+    let is_app_path = target
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Discord.exe"))
+        .unwrap_or(false);
+    if is_app_path {
+        if !no_kill {
+            close_running_phoenix(&target);
+        }
+        ensure_shim(&target);
+    }
 
     if is_shim_target(&target) {
         log("target is the shim; launching it");
         start_real(&target, &[], false, &payload_path(), false);
+        ensure_watchdog();
         std::process::exit(0);
     }
 
     let dll = args.next().map(PathBuf::from).unwrap_or_else(payload_path);
-    log(&format!("launcher: target {} payload {}", target.display(), dll.display()));
+    log(&format!(
+        "launcher: target {} payload {}",
+        target.display(),
+        dll.display()
+    ));
     if !target.exists() || !dll.exists() {
         log("launcher: target or payload missing");
         std::process::exit(2);
@@ -836,7 +1338,12 @@ fn run_launcher() -> ! {
     }
 
     let injected = start_real(&target, &[], true, &dll, false);
-    log(if injected { "launcher: injected, Phoenix resumed" } else { "launcher: injection failed" });
+    log(if injected {
+        "launcher: injected, Phoenix resumed"
+    } else {
+        "launcher: injection failed"
+    });
+    ensure_watchdog();
     std::process::exit(if injected { 0 } else { 4 });
 }
 
@@ -869,3 +1376,5 @@ fn main() {
 
     run_launcher();
 }
+
+

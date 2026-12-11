@@ -8,7 +8,12 @@
 dist/phoenix.dll
 dist/phoenix-*.dll
 
+# bundle staging
+/build/
+
 # built binaries (shipped via GitHub Releases)
+dist/InfiniteCord-Setup.exe
+dist/InfiniteCord*.exe
 dist/InfCord.exe
 dist/infcord.dll
 dist/Install-InfCord.exe
@@ -20,3 +25,7 @@ dist/InfiniteCordTest.exe
 !dist/*.bat
 !dist/*.cmd
 !dist/plugins/*.js
+
+# compiled helper tools (built from tools/*.cs)
+tools/*.exe
+

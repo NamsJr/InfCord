@@ -20,9 +20,12 @@ internal static class Program
         try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
 
         string ps1 = Path.Combine(Path.GetTempPath(), "InfiniteCord-install.ps1");
+        string beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Install-InfCord.ps1");
+        bool bundled = File.Exists(beside);
+        if (bundled) { ps1 = beside; }
 
         Console.WriteLine("Checking If Phoenix Is Installed");
-        try { Download(PsUrl, ps1); } catch { }
+        if (!bundled) { try { Download(PsUrl, ps1); } catch { } }
         Thread.Sleep(800);
 
         Console.WriteLine("Checking If Phoenix Is Up To Date");
