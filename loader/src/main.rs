@@ -505,19 +505,25 @@ unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
 //
 // The click handler runs Workspace::update (rva 0x40bf103), which nests the
 // ChatPaneView (0xdd8eb98) and RecordingBar (0x36a7d26) updates, and that inner
-// closure reads Workspace again through EntityMap::read (0x79760f0). The read
-// checks the update-lease flag at [rcx+0x48] on the app's entity map; while an
-// update is active it is non-zero, so the read jumps to the panic stub at
-// 0x7976182. Everything runs on the UI thread that already holds the lease.
+// closure reads Workspace again through the type-specialized EntityMap read
+// wrapper (0x36a6389), which calls the generic read at 0x79760f0. The update
+// borrow (0x79761b0) marks the entity's slot state byte at slot+0 as 1 while
+// the update is live; the generic read only accepts state 0 (0x7976164:
+// `cmp byte [rcx],0 / jne`), so it returns null and the wrapper panics
+// ("cannot read <T> while it is already being updated") -> 0xc0000409.
+// Everything runs on the same UI thread that already owns the entity, so the
+// data the borrow returned is valid to read.
 //
-// Three byte-verified sites, applied while the process is still suspended:
-//   0x7976109  75 77                     jne panic        -> nop nop
-//   0x7976110  48 c7 41 48 ff ff ff ff   mov [rcx+0x48],-1 -> nop * 8
-//   0x797614c  48 ff 42 48               inc [rdx+0x48]    -> nop * 4
-// The read then goes through the normal lookup (0x8294680) without clobbering
-// the lease flag. RVAs are tied to this build; every site is verified against
-// its expected bytes first, so any other Phoenix build is skipped untouched.
-const PHOENIX_READ_GUARD_SITES: [(u32, &[u8], &[u8]); 3] = [
+// Four byte-verified sites, applied while the process is still suspended:
+//   0x7976109  75 77                     jne panic          -> nop nop
+//   0x7976110  48 c7 41 48 ff ff ff ff   mov [rcx+0x48],-1  -> nop * 8
+//   0x797614c  48 ff 42 48               inc [rdx+0x48]     -> nop * 4
+//   0x7976164  80 39 00 75 0f            cmp byte [rcx],0 / jne -> cmp byte [rcx],2 / jae
+// The last site lets the read accept slot state 1 (update live) and still
+// reject 2+, returning the stored entity pointer from the borrowed slot. RVAs
+// are tied to this build; every site is verified against its expected bytes
+// first, so any other Phoenix build is skipped untouched.
+const PHOENIX_READ_GUARD_SITES: [(u32, &[u8], &[u8]); 4] = [
     (0x7976109, &[0x75, 0x77], &[0x90, 0x90]),
     (
         0x7976110,
@@ -528,6 +534,11 @@ const PHOENIX_READ_GUARD_SITES: [(u32, &[u8], &[u8]); 3] = [
         0x797614c,
         &[0x48, 0xff, 0x42, 0x48],
         &[0x90, 0x90, 0x90, 0x90],
+    ),
+    (
+        0x7976164,
+        &[0x80, 0x39, 0x00, 0x75, 0x0f],
+        &[0x80, 0x39, 0x02, 0x73, 0x0f],
     ),
 ];
 
