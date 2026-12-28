@@ -146,6 +146,20 @@ extern "system" {
         template: HANDLE,
     ) -> HANDLE;
     fn SetHandleInformation(h: HANDLE, mask: u32, flags: u32) -> i32;
+    fn ReadProcessMemory(
+        h: HANDLE,
+        addr: *const c_void,
+        buf: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+    fn VirtualProtectEx(
+        h: HANDLE,
+        addr: *mut c_void,
+        size: usize,
+        prot: u32,
+        old: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -190,6 +204,7 @@ const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const STILL_ACTIVE: u32 = 259;
@@ -477,6 +492,168 @@ unsafe fn inject_remote(hproc: HANDLE, dll: &Path) -> bool {
     WaitForSingleObject(thread, 0xFFFF_FFFF);
     CloseHandle(thread);
     true
+}
+
+// ---- Phoenix voice-message reentrancy fix ----------------------------------
+//
+// Phoenix 0.1.0.2383 (discord-desktop 0.1.0, build ef01fa9) aborts the UI thread
+// when the voice-message recorder is opened:
+//
+//   thread 'main' panicked at gpui-pre/src/app/entity_map.rs:196:32:
+//   cannot read discord_desktop_workspace::workspace::Workspace while it is
+//   already being updated
+//
+// The click handler runs Workspace::update (rva 0x40bf103), which nests the
+// ChatPaneView (0xdd8eb98) and RecordingBar (0x36a7d26) updates, and that inner
+// closure reads Workspace again through EntityMap::read (0x79760f0). The read
+// checks the update-lease flag at [rcx+0x48] on the app's entity map; while an
+// update is active it is non-zero, so the read jumps to the panic stub at
+// 0x7976182. Everything runs on the UI thread that already holds the lease.
+//
+// Three byte-verified sites, applied while the process is still suspended:
+//   0x7976109  75 77                     jne panic        -> nop nop
+//   0x7976110  48 c7 41 48 ff ff ff ff   mov [rcx+0x48],-1 -> nop * 8
+//   0x797614c  48 ff 42 48               inc [rdx+0x48]    -> nop * 4
+// The read then goes through the normal lookup (0x8294680) without clobbering
+// the lease flag. RVAs are tied to this build; every site is verified against
+// its expected bytes first, so any other Phoenix build is skipped untouched.
+const PHOENIX_READ_GUARD_SITES: [(u32, &[u8], &[u8]); 3] = [
+    (0x7976109, &[0x75, 0x77], &[0x90, 0x90]),
+    (
+        0x7976110,
+        &[0x48, 0xc7, 0x41, 0x48, 0xff, 0xff, 0xff, 0xff],
+        &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+    ),
+    (
+        0x797614c,
+        &[0x48, 0xff, 0x42, 0x48],
+        &[0x90, 0x90, 0x90, 0x90],
+    ),
+];
+
+#[repr(C)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    peb_base_address: *mut c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+/// Read the main image base out of the child's PEB. Works while the process is
+/// still CREATE_SUSPENDED, before ntdll has filled the loader module list.
+unsafe fn suspended_image_base(hproc: HANDLE) -> Option<usize> {
+    let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+    if ntdll.is_null() {
+        return None;
+    }
+    let q = GetProcAddress(ntdll, b"NtQueryInformationProcess\0".as_ptr());
+    if q.is_null() {
+        return None;
+    }
+    let query: extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32 =
+        std::mem::transmute(q);
+    let mut pbi: ProcessBasicInformation = std::mem::zeroed();
+    let mut ret = 0u32;
+    // ProcessBasicInformation = 0
+    let st = query(
+        hproc,
+        0,
+        &mut pbi as *mut _ as *mut c_void,
+        std::mem::size_of::<ProcessBasicInformation>() as u32,
+        &mut ret,
+    );
+    if st != 0 || pbi.peb_base_address.is_null() {
+        return None;
+    }
+    // x64 PEB.ImageBaseAddress sits at +0x10.
+    let mut base = 0usize;
+    let mut got = 0usize;
+    let rd = ReadProcessMemory(
+        hproc,
+        (pbi.peb_base_address as *const u8).add(0x10) as *const c_void,
+        &mut base as *mut _ as *mut c_void,
+        std::mem::size_of::<usize>(),
+        &mut got,
+    );
+    if rd == 0 || got != std::mem::size_of::<usize>() || base == 0 {
+        return None;
+    }
+    Some(base)
+}
+
+/// Apply the read-guard patch to the suspended Phoenix image. Returns how many
+/// of the three sites are in the patched state (3 = full fix).
+unsafe fn patch_voice_message_crash(hproc: HANDLE) -> u32 {
+    let Some(base) = suspended_image_base(hproc) else {
+        log("patch: could not resolve suspended image base; voice fix skipped");
+        return 0;
+    };
+    let mut applied = 0u32;
+    for (rva, orig, patched) in PHOENIX_READ_GUARD_SITES {
+        let n = orig.len();
+        let addr = (base + rva as usize) as *mut c_void;
+        let mut cur = [0u8; 16];
+        let mut got = 0usize;
+        if ReadProcessMemory(
+            hproc,
+            addr as *const c_void,
+            cur.as_mut_ptr() as *mut c_void,
+            n,
+            &mut got,
+        ) == 0
+            || got != n
+        {
+            log(&format!(
+                "patch: read failed at {rva:#x} (err {})",
+                GetLastError()
+            ));
+            continue;
+        }
+        if &cur[..n] == patched {
+            applied += 1;
+            continue;
+        }
+        if &cur[..n] != orig {
+            log(&format!(
+                "patch: unexpected bytes at {rva:#x}: {:02x?}; build not patched",
+                &cur[..n]
+            ));
+            continue;
+        }
+        let mut old_prot = 0u32;
+        if VirtualProtectEx(hproc, addr, n, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+            log(&format!(
+                "patch: VirtualProtectEx failed at {rva:#x} (err {})",
+                GetLastError()
+            ));
+            continue;
+        }
+        let mut wrote = 0usize;
+        let w = WriteProcessMemory(
+            hproc,
+            addr,
+            patched.as_ptr() as *const c_void,
+            n,
+            &mut wrote,
+        );
+        let mut restore = 0u32;
+        VirtualProtectEx(hproc, addr, n, old_prot, &mut restore);
+        if w == 0 || wrote != n {
+            log(&format!(
+                "patch: WriteProcessMemory failed at {rva:#x} (err {})",
+                GetLastError()
+            ));
+            continue;
+        }
+        applied += 1;
+    }
+    log(&format!(
+        "patch: voice-message read guard {applied}/{} sites at base {base:#x}",
+        PHOENIX_READ_GUARD_SITES.len()
+    ));
+    applied
 }
 
 // ---- shim plumbing ---------------------------------------------------------
@@ -905,6 +1082,11 @@ fn start_real_with_env(
     let pid = pi.dwProcessId;
     let mut injected = false;
     if inject {
+        // The process is still suspended here: patch the Phoenix read guard
+        // before the first instruction runs.
+        unsafe {
+            patch_voice_message_crash(pi.hProcess);
+        }
         injected = unsafe { inject_apc(pi.hProcess, pi.hThread, dll) };
         if !injected {
             if abort_on_fail {
