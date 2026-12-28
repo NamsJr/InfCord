@@ -77,6 +77,20 @@ for a build-pinned loader and otherwise tracks the official Sunbird loader from
 updater plugin — re-running `InfiniteCord-Setup.exe` refreshes the launcher and
 the shim.
 
+## Debug logs
+
+The launcher/shim captures the injected runtime's stdout+stderr — the full
+Sunbird log stream, including Rust panic messages — into `runtime.log`, and
+mirrors its own lines into `shim.log`, inside a debug folder. Folder resolution
+order:
+
+1. `INFCORD_DEBUG_DIR` environment variable
+2. first non-empty line of `%LOCALAPPDATA%\InfCord\debug-dir.txt`
+3. `%LOCALAPPDATA%\InfCord\logs` (default)
+
+The sync stage's console output goes to `install-sync.log` in the same folder.
+No folder has to pre-exist; it is created on first launch.
+
 ## Build the installer
 
 ```powershell

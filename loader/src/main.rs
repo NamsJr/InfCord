@@ -136,6 +136,16 @@ extern "system" {
     ) -> i32;
     fn TerminateProcess(process: HANDLE, code: u32) -> i32;
     fn GetExitCodeProcess(process: HANDLE, code: *mut u32) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sa: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: HANDLE,
+    ) -> HANDLE;
+    fn SetHandleInformation(h: HANDLE, mask: u32, flags: u32) -> i32;
 }
 
 #[link(name = "user32")]
@@ -167,6 +177,14 @@ const IMAGE_ICON: u32 = 1;
 const LR_LOADFROMFILE: u32 = 0x0010;
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+const FILE_APPEND_DATA: u32 = 0x0000_0004;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const OPEN_ALWAYS: u32 = 4;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+const INVALID_HANDLE_VALUE: isize = -1;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -197,9 +215,31 @@ fn install_dir() -> PathBuf {
     PathBuf::from(base).join("InfCord")
 }
 
+/// Debug log folder. Order: INFCORD_DEBUG_DIR env var, then the first line of
+/// %LOCALAPPDATA%\InfCord\debug-dir.txt, then %LOCALAPPDATA%\InfCord\logs.
+/// Every launcher/shim/watchdog line and the injected runtime's stderr (its
+/// whole log stream, including Rust panics) lands here for debugging.
+fn debug_log_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("INFCORD_DEBUG_DIR") {
+        let t = dir.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    let cfg = install_dir().join("debug-dir.txt");
+    if let Ok(text) = fs::read_to_string(&cfg) {
+        if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return PathBuf::from(line);
+        }
+    }
+    install_dir().join("logs")
+}
+
 /// Append one line to %LOCALAPPDATA%\InfCord\shim.log, trimming the file so a
-/// long-lived watchdog cannot grow it without bound.
+/// long-lived watchdog cannot grow it without bound, and mirror the line into
+/// the debug log folder.
 fn log(msg: &str) {
+    let line = format!("[{}] {}", now_secs(), msg);
     let dir = install_dir();
     let _ = fs::create_dir_all(&dir);
     let path = dir.join("shim.log");
@@ -207,8 +247,46 @@ fn log(msg: &str) {
         let _ = fs::remove_file(&path);
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{}] {}", now_secs(), msg);
+        let _ = writeln!(f, "{line}");
     }
+    let dbg = debug_log_dir();
+    if dbg != dir {
+        let _ = fs::create_dir_all(&dbg);
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dbg.join("shim.log"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// Open `path` append-only with the inherit flag set, so a child spawned with
+/// bInheritHandles can use it as stdout/stderr. Returns null on failure.
+fn open_inheritable_log(path: &Path) -> HANDLE {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let w = wide_os(path.as_os_str());
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    }
+    h
 }
 
 fn now_secs() -> u64 {
@@ -773,13 +851,37 @@ fn start_real_with_env(
     } else {
         env_block.as_ptr() as *mut c_void
     };
+    // Capture the child's stdout/stderr (the injected runtime's whole log,
+    // including Rust panic messages) into the debug folder. Without this the
+    // runtime's stderr goes nowhere when launched from the shim.
+    let runtime_log = debug_log_dir().join("runtime.log");
+    let log_h = open_inheritable_log(&runtime_log);
+    let mut inherit: i32 = 0;
+    if !log_h.is_null() {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = std::ptr::null_mut();
+        si.hStdOutput = log_h;
+        si.hStdError = log_h;
+        inherit = 1;
+        log(&format!(
+            "runtime log: {} (requested {})",
+            runtime_log.display(),
+            real.display()
+        ));
+    } else {
+        log(&format!(
+            "runtime log unavailable at {} (err {})",
+            runtime_log.display(),
+            unsafe { GetLastError() }
+        ));
+    }
     let ok = unsafe {
         CreateProcessW(
             app.as_ptr(),
             cmd.as_mut_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            0,
+            inherit,
             flags,
             env_ptr,
             cwd.as_ptr(),
@@ -787,6 +889,11 @@ fn start_real_with_env(
             &mut pi,
         )
     };
+    if !log_h.is_null() {
+        unsafe {
+            CloseHandle(log_h);
+        }
+    }
     if ok == 0 {
         log(&format!(
             "CreateProcessW failed (err {}) for {}",
@@ -903,9 +1010,32 @@ fn run_sync(wait: bool) {
     .arg(&script)
     .args(["-Stage", "sync"])
     .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
     .creation_flags(CREATE_NO_WINDOW);
+    // Mirror the sync stage's console output into the debug folder too.
+    let sync_log_path = debug_log_dir().join("install-sync.log");
+    let sync_out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sync_log_path)
+        .ok();
+    match sync_out {
+        Some(f) => {
+            match f.try_clone() {
+                Ok(f2) => {
+                    cmd.stdout(Stdio::from(f));
+                    cmd.stderr(Stdio::from(f2));
+                }
+                Err(_) => {
+                    cmd.stdout(Stdio::from(f));
+                    cmd.stderr(Stdio::null());
+                }
+            };
+        }
+        None => {
+            cmd.stdout(Stdio::null());
+            cmd.stderr(Stdio::null());
+        }
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1348,6 +1478,11 @@ fn run_launcher() -> ! {
 }
 
 fn main() {
+    // Own panics also land in the shim log + debug folder instead of vanishing
+    // on a windows-subsystem process.
+    std::panic::set_hook(Box::new(|info| {
+        log(&format!("launcher panic: {info}"));
+    }));
     let mut argv = std::env::args_os().skip(1);
     let first = argv.next();
     match first.as_deref().and_then(|s| s.to_str()) {
